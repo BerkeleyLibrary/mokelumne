@@ -363,7 +363,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
             task_id="await_job_completion",
             map_index_template=HTTP_DOCUMENT_INDEX,
             document=document,
-            endpoint=submitted_job.output,
+            job=submitted_job.output,
             max_poll_interval="{{ params.max_poll_interval }}",
             max_total_poll_time="{{ params.max_total_poll_time }}",
         )

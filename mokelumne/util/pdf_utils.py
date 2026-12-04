@@ -347,7 +347,7 @@ def get_ocr_languages() -> list[str]:
 
 
 class SubmitOcrJobOperator(HttpOperator):
-    """Submit prepared document images to Quiabo and return the polling endpoint."""
+    """Submit prepared document images to Quiabo and return the job response."""
 
     template_fields = (
         *HttpOperator.template_fields,
@@ -395,11 +395,11 @@ class SubmitOcrJobOperator(HttpOperator):
             "languages": self.language.split("+"),
         }
 
-    def execute(self, context: Context) -> str:
+    def execute(self, context: Context) -> dict[str, Any]:
         """Submit the JSON payload using the inherited HTTP machinery.
 
         :param context: Airflow task execution context.
-        :returns: Endpoint for polling the submitted job.
+        :returns: Quiabo job submission response.
         """
         payload = self.request_payload()
         requested = cast(list[str], payload["languages"])
@@ -411,14 +411,16 @@ class SubmitOcrJobOperator(HttpOperator):
             instance_name=conf.get("api", "instance_name", fallback="mokelumne"),
         )
         self.request_kwargs["json"] = payload
-        return cast(str, super().execute(context))
+        return cast(dict[str, Any], super().execute(context))
 
-    def process_response(self, context: Context, response: Any) -> str:
-        """Validate Quiabo's submission response and extract its polling endpoint.
+    def process_response(
+        self, context: Context, response: Any
+    ) -> dict[str, Any]:
+        """Validate and return Quiabo's job submission response.
 
         :param context: Airflow task execution context.
         :param response: HTTP response from Quiabo.
-        :returns: Endpoint for polling the submitted job.
+        :returns: Validated job submission response.
         """
         if response.status_code != HTTPStatus.ACCEPTED:
             raise AirflowException("Quiabo returned an invalid job submission response")
@@ -431,20 +433,21 @@ class SubmitOcrJobOperator(HttpOperator):
         ):
             raise AirflowException("Quiabo returned an invalid job submission response")
         self.log.info("Job submission accepted: %s", payload)
-        return cast(str, payload["job_status"])
+        return payload
 
 
 class OcrJobSensor(HttpSensor):
     """Poll a Quiabo job until it finishes and return its final payload."""
 
     template_fields = (
-        *HttpSensor.template_fields, "document", "max_poll_interval", "max_total_poll_time",
+        *HttpSensor.template_fields,
+        "document", "job", "max_poll_interval", "max_total_poll_time",
     )
 
     def __init__(
         self,
         *,
-        endpoint: str,
+        job: dict[str, Any],
         document: dict[str, str],
         max_poll_interval: int | str = 1,
         max_total_poll_time: int | str = 3,
@@ -453,7 +456,7 @@ class OcrJobSensor(HttpSensor):
     ) -> None:
         """Configure rescheduled polling with exponential backoff.
 
-        :param endpoint: Job status endpoint returned by submission.
+        :param job: Job submission response returned by Quiabo.
         :param document: Document associated with the job, used for mapped task labels.
         :param max_poll_interval: Maximum interval between polls, in hours.
         :param max_total_poll_time: Maximum polling duration, in days.
@@ -461,20 +464,22 @@ class OcrJobSensor(HttpSensor):
         :param kwargs: Additional Airflow sensor arguments.
         """
         super().__init__(
-            endpoint=endpoint, http_conn_id=http_conn_id,
+            endpoint="", http_conn_id=http_conn_id,
             response_check=self.check_job_completion,
             mode="reschedule", deferrable=False,
             poke_interval=15, exponential_backoff=True, **kwargs,
         )
+        self.job = job
         self.document = document
         self.max_poll_interval = max_poll_interval
         self.max_total_poll_time = max_total_poll_time
 
     def pre_execute(self, context: Context) -> None:
-        """Apply rendered polling limits before each execution.
+        """Apply rendered job information and polling limits before each execution.
 
         :param context: Airflow task execution context.
         """
+        self.endpoint = self.job["job_status"]
         self.max_wait = timedelta(hours=int(self.max_poll_interval))
         self.timeout = timedelta(days=int(self.max_total_poll_time)).total_seconds()
         super().pre_execute(context)

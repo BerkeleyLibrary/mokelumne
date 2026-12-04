@@ -8,7 +8,7 @@ import pytest
 import pyvips
 from airflow.sdk.exceptions import AirflowException, AirflowSkipException
 
-from mokelumne.util.pdf_utils import SubmitOcrJobOperator
+from mokelumne.util.pdf_utils import OcrJobSensor, SubmitOcrJobOperator
 from test.conftest import mock_ti
 from test.util.dag_helper import get_dag
 
@@ -33,14 +33,20 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
     task_function("check_if_processed")(document, str(destination), Mock())
     workspace = task_function("prepare_workspace")(document, str(tmp_path / "run"))
     file_list = task_function("prepare_images")(document, workspace, 200)
+
+    payload = {
+        "job_id": "job-123",
+        "job_status": "jobs/job-123",
+        "status": "PENDING",
+        "estimated_completion_at": "2026-12-03T23:15:00+00:00",
+    }
+
     responses = {
         ("GET", "http://quiabo.test/languages"): Mock(
             status_code=200, json=Mock(return_value={"languages": ["fra", "eng", "spa"]}),
         ),
         ("POST", "http://quiabo.test/jobs"): Mock(
-            status_code=202, json=Mock(return_value={
-                "job_id": "job-123", "job_status": "jobs/job-123", "status": "PENDING",
-            }),
+            status_code=202, json=Mock(return_value=payload.copy()),
         ),
     }
     sent_requests = []
@@ -52,6 +58,7 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("AIRFLOW__API__INSTANCE_NAME", "test")
     monkeypatch.setenv("AIRFLOW_CONN_QUIABO_DEFAULT", "http://quiabo.test")
     monkeypatch.setattr("requests.Session.send", send_request)
+
     other_document = {"source": "/source/other", "output": "other.pdf"}
     available = DAG.get_task("fetch_ocr_languages").python_callable(
         [document, other_document], str(destination),
@@ -67,10 +74,13 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
         file_list_path=file_list, available_languages=available,
     )
 
-    assert submit.execute({"ti": mock_ti(
+    ti = mock_ti(
         dag_id="pdf_creation", run_id="test_run",
         task_id="process_document.submit_ocr_job", map_index=1,
-    )}) == "jobs/job-123"
+    )
+    job = submit.execute({"ti": ti})
+    assert job == payload
+
     with pytest.raises(AirflowException, match="unavailable in Quiabo: deu"):
         rejected.execute({})
 
@@ -86,8 +96,20 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
         "languages": ["eng", "fra"],
         "correlation_id": "test/pdf_creation/test_run/process_document.submit_ocr_job/1",
     }
-    assert Path(file_list).read_text(encoding="utf-8") == f"{workspace}/00000001.tif\n"
-    assert (Path(workspace) / "00000001.tif").is_file()
+
+    image_path = Path(workspace) / "00000001.tif"
+    assert Path(file_list).read_text(encoding="utf-8") == f"{image_path}\n"
+    assert image_path.is_file()
+
+    sensor = OcrJobSensor(
+        task_id="poll",
+        document=document,
+        job=job,
+    )
+    sensor.pre_execute({})
+
+    assert sensor.endpoint == "jobs/job-123"
+    assert sensor.job["estimated_completion_at"] == payload["estimated_completion_at"]
 
 
 @pytest.mark.parametrize("existing_outputs", [(), ("existing.pdf",)], ids=["empty", "all-skipped"])

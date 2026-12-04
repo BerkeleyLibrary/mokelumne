@@ -71,7 +71,13 @@ class TestOcrJobSensor:
 def test_polling_limits_are_templated() -> None:
     """Apply per-run polling limits after rendering the sensor's inputs."""
     sensor = OcrJobSensor(
-        task_id="poll", endpoint="jobs/job-123",
+        task_id="poll",
+        job={
+            "job_id": "job-123",
+            "job_status": "jobs/job-123",
+            "status": "PENDING",
+            "estimated_completion_at": "2026-12-03T23:15:00+00:00",
+        },
         document={"source": "/src/document", "output": "document.pdf"},
         max_poll_interval="{{ params.max_poll_interval }}",
         max_total_poll_time="{{ params.max_total_poll_time }}",
@@ -86,6 +92,7 @@ def test_polling_limits_are_templated() -> None:
     assert sensor.timeout == 432000
     assert sensor.mode == "reschedule"
     assert sensor.exponential_backoff is True
+    assert sensor.endpoint == "jobs/job-123"
 
 
 def test_sensor_polls_until_job_finishes(monkeypatch) -> None:
@@ -105,10 +112,17 @@ def test_sensor_polls_until_job_finishes(monkeypatch) -> None:
     monkeypatch.setenv("AIRFLOW_CONN_QUIABO_DEFAULT", "http://quiabo.test")
     monkeypatch.setattr("requests.Session.send", send_request)
     sensor = OcrJobSensor(
-        task_id="poll", endpoint="jobs/job-123",
+        task_id="poll",
+        job={
+            "job_id": "job-123",
+            "job_status": "jobs/job-123",
+            "status": "PENDING",
+            "estimated_completion_at": "2026-12-03T23:15:00+00:00",
+        },
         document={"source": "/src/document", "output": "document.pdf"},
     )
 
+    sensor.pre_execute({})
     assert not sensor.poke({})
     result = sensor.poke({})
 

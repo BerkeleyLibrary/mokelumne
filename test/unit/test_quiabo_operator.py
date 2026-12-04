@@ -27,14 +27,20 @@ def test_request_payload(operator: SubmitOcrJobOperator) -> None:
     }
 
 
-def test_accepted_response_returns_polling_endpoint(operator: SubmitOcrJobOperator) -> None:
-    """Extract the polling endpoint from an accepted pending job."""
+def test_accepted_response_returns_job_payload(
+    operator: SubmitOcrJobOperator,
+) -> None:
+    """Preserve the complete response from an accepted pending job."""
     response = Mock(status_code=202)
-    response.json.return_value = {
-        "job_id": "job-123", "job_status": "jobs/job-123", "status": "PENDING",
+    payload = {
+        "job_id": "job-123",
+        "job_status": "jobs/job-123",
+        "status": "PENDING",
+        "estimated_completion_at": "2026-12-03T23:15:00+00:00",
     }
+    response.json.return_value = payload
 
-    assert operator.process_response({}, response) == "jobs/job-123"
+    assert operator.process_response({}, response) == payload
 
 
 @pytest.mark.parametrize("status_code,payload", [
