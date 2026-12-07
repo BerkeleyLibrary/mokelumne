@@ -41,8 +41,10 @@ class TestPDFCreationDag:
         assert "destination_volume" in DAG.params
         assert "destination_subdirectory" in DAG.params
         assert "language" in DAG.params
-        assert "max_poll_interval" in DAG.params
-        assert "max_total_poll_time" in DAG.params
+        assert "timeout_scaling_factor" in DAG.params
+        assert DAG.params["timeout_scaling_factor"] == 1.5
+        assert "max_poll_interval" not in DAG.params
+        assert "max_total_poll_time" not in DAG.params
         assert "max_resolution" in DAG.params
 
     def test_submission_polling_and_publication_order(self):

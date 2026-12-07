@@ -1,6 +1,7 @@
 """Test document preparation branches and dependencies in the PDF DAG."""
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, call
 
@@ -40,7 +41,6 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
         "status": "PENDING",
         "estimated_completion_at": "2026-12-03T23:15:00+00:00",
     }
-
     responses = {
         ("GET", "http://quiabo.test/languages"): Mock(
             status_code=200, json=Mock(return_value={"languages": ["fra", "eng", "spa"]}),
@@ -58,6 +58,14 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("AIRFLOW__API__INSTANCE_NAME", "test")
     monkeypatch.setenv("AIRFLOW_CONN_QUIABO_DEFAULT", "http://quiabo.test")
     monkeypatch.setattr("requests.Session.send", send_request)
+    submitted_at = datetime(
+        2026, 12, 3, 23, 13, 0, tzinfo=timezone.utc,
+    )
+    mock_datetime = Mock(wraps=datetime)
+    mock_datetime.now.return_value = submitted_at
+    monkeypatch.setattr(
+        "mokelumne.util.pdf_utils.datetime", mock_datetime,
+    )
 
     other_document = {"source": "/source/other", "output": "other.pdf"}
     available = DAG.get_task("fetch_ocr_languages").python_callable(
@@ -79,7 +87,10 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
         task_id="process_document.submit_ocr_job", map_index=1,
     )
     job = submit.execute({"ti": ti})
-    assert job == payload
+    assert job == {
+        **payload,
+        "estimated_processing_seconds": 120.0,
+    }
 
     with pytest.raises(AirflowException, match="unavailable in Quiabo: deu"):
         rejected.execute({})
@@ -110,6 +121,7 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
 
     assert sensor.endpoint == "jobs/job-123"
     assert sensor.job["estimated_completion_at"] == payload["estimated_completion_at"]
+    assert sensor.timeout == 180.0
 
 
 @pytest.mark.parametrize("existing_outputs", [(), ("existing.pdf",)], ids=["empty", "all-skipped"])

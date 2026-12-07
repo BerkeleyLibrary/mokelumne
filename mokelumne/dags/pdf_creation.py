@@ -77,23 +77,16 @@ VALID_PDF_VOLUMES = storage.get_assets_volumes(include_fixtures=SHOW_FIXTURES)
             title="Cleanup scratch directory after run?",
             description="If true, the scratch directory will be deleted after a successful run.",
         ),
-        "max_poll_interval": params.configurable_param(
-            "pdf_creation_max_poll_interval_",
-            default=1,
-            type="integer",
-            minimum=1,
-            maximum=3,
-            title="Maximum poll interval",
-            description="This is the maximum time in hours between polling attempts.",
-        ),
-        "max_total_poll_time": params.configurable_param(
-            "pdf_creation_max_total_poll_time_",
-            default=3,
-            type="integer",
-            minimum=1,
-            maximum=7,
-            title="Maximum total poll time",
-            description="This is the maximum total time in days for all polling attempts.",
+        "timeout_scaling_factor": params.configurable_param(
+            "pdf_creation_timeout_scaling_factor_",
+            default=1.5,
+            type="number",
+            minimum=1.0,
+            title="Timeout scaling factor",
+            description=(
+                "Multiplier applied to the estimated OCR processing time "
+                "to determine how long to wait for a job to complete."
+            ),
         ),
         "max_resolution": params.configurable_param(
             "pdf_creation_max_resolution_",
@@ -364,8 +357,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
             map_index_template=HTTP_DOCUMENT_INDEX,
             document=document,
             job=submitted_job.output,
-            max_poll_interval="{{ params.max_poll_interval }}",
-            max_total_poll_time="{{ params.max_total_poll_time }}",
+            timeout_scaling_factor="{{ params.timeout_scaling_factor }}",
         )
         successful_job = check_job_status(document=document, job=completed_job.output)
         validated_job = validate_pdf(document=document, job=successful_job)

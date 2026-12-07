@@ -4,7 +4,7 @@ import hashlib
 import re
 import shutil
 from collections.abc import Iterable
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, cast
@@ -410,8 +410,30 @@ class SubmitOcrJobOperator(HttpOperator):
             ti=context["ti"],
             instance_name=conf.get("api", "instance_name", fallback="mokelumne"),
         )
+
         self.request_kwargs["json"] = payload
-        return cast(dict[str, Any], super().execute(context))
+        submitted_at = datetime.now(timezone.utc)
+        job = cast(dict[str, Any], super().execute(context))
+
+        try:
+            estimated_completion_at = datetime.fromisoformat(
+                job["estimated_completion_at"]
+            )
+        except ValueError as error:
+            raise AirflowException(
+                "Quiabo returned an invalid estimated completion timestamp"
+            ) from error
+
+        if estimated_completion_at.tzinfo is None:
+            raise AirflowException(
+                "Quiabo returned an estimated completion timestamp without a timezone"
+            )
+
+        job["estimated_processing_seconds"] = (
+            estimated_completion_at - submitted_at
+        ).total_seconds()
+
+        return job
 
     def process_response(
         self, context: Context, response: Any
@@ -430,6 +452,7 @@ class SubmitOcrJobOperator(HttpOperator):
             and isinstance(payload.get("job_id"), str)
             and isinstance(payload.get("job_status"), str)
             and payload.get("status") == "PENDING"
+            and isinstance(payload.get("estimated_completion_at"), str)
         ):
             raise AirflowException("Quiabo returned an invalid job submission response")
         self.log.info("Job submission accepted: %s", payload)
@@ -441,7 +464,7 @@ class OcrJobSensor(HttpSensor):
 
     template_fields = (
         *HttpSensor.template_fields,
-        "document", "job", "max_poll_interval", "max_total_poll_time",
+        "document", "job", "timeout_scaling_factor",
     )
 
     def __init__(
@@ -449,8 +472,7 @@ class OcrJobSensor(HttpSensor):
         *,
         job: dict[str, Any],
         document: dict[str, str],
-        max_poll_interval: int | str = 1,
-        max_total_poll_time: int | str = 3,
+        timeout_scaling_factor: float | str = 1.5,
         http_conn_id: str = QUIABO_CONN_ID,
         **kwargs: Any,
     ) -> None:
@@ -458,8 +480,7 @@ class OcrJobSensor(HttpSensor):
 
         :param job: Job submission response returned by Quiabo.
         :param document: Document associated with the job, used for mapped task labels.
-        :param max_poll_interval: Maximum interval between polls, in hours.
-        :param max_total_poll_time: Maximum polling duration, in days.
+        :param timeout_scaling_factor: Multiplier applied to the estimated processing duration.
         :param http_conn_id: Airflow connection for Quiabo.
         :param kwargs: Additional Airflow sensor arguments.
         """
@@ -471,8 +492,7 @@ class OcrJobSensor(HttpSensor):
         )
         self.job = job
         self.document = document
-        self.max_poll_interval = max_poll_interval
-        self.max_total_poll_time = max_total_poll_time
+        self.timeout_scaling_factor = timeout_scaling_factor
 
     def pre_execute(self, context: Context) -> None:
         """Apply rendered job information and polling limits before each execution.
@@ -480,8 +500,11 @@ class OcrJobSensor(HttpSensor):
         :param context: Airflow task execution context.
         """
         self.endpoint = self.job["job_status"]
-        self.max_wait = timedelta(hours=int(self.max_poll_interval))
-        self.timeout = timedelta(days=int(self.max_total_poll_time)).total_seconds()
+        self.max_wait = timedelta(hours=1)
+        self.timeout = (
+            self.job["estimated_processing_seconds"]
+            * float(self.timeout_scaling_factor)
+        )
         super().pre_execute(context)
 
     @staticmethod
