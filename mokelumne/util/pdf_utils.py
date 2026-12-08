@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from airflow.exceptions import AirflowException
+from airflow.providers.http.hooks.http import HttpHook
 from airflow.providers.http.operators.http import HttpOperator
 from airflow.providers.http.sensors.http import HttpSensor
 from airflow.sdk import Context, PokeReturnValue
@@ -376,12 +377,36 @@ class SubmitOcrJobOperator(HttpOperator):
         :returns: Endpoint for polling the submitted job.
         """
         payload = self.request_payload()
+        self._validate_languages(cast(list[str], payload["languages"]))
         payload["correlation_id"] = observability.task_instance_correlation_id(
             ti=context["ti"],
             instance_name=conf.get("api", "instance_name", fallback="mokelumne"),
         )
         self.request_kwargs["json"] = payload
         return cast(str, super().execute(context))
+
+    def _validate_languages(self, requested: list[str]) -> None:
+        """Require every requested language to be available on Quiabo.
+
+        :param requested: Tesseract language codes to submit.
+        :type requested: list[str]
+        :raises AirflowException: If Quiabo cannot confirm the requested languages.
+        """
+        response = HttpHook(
+            method="GET", http_conn_id=self.http_conn_id, auth_type=self.auth_type,
+        ).run(endpoint="/languages", extra_options={"check_response": False})
+        if response.status_code != HTTPStatus.OK:
+            raise AirflowException(f"Quiabo language lookup returned HTTP {response.status_code}")
+        try:
+            payload = response.json()
+        except ValueError as error:
+            raise AirflowException("Quiabo returned an invalid language list") from error
+        available = payload.get("languages") if isinstance(payload, dict) else None
+        if not isinstance(available, list) or not all(isinstance(code, str) for code in available):
+            raise AirflowException("Quiabo returned an invalid language list")
+        missing = sorted(set(requested).difference(available))
+        if missing:
+            raise AirflowException(f"OCR languages unavailable in Quiabo: {', '.join(missing)}")
 
     def process_response(self, context: Context, response: Any) -> str:
         """Validate Quiabo's submission response and extract its polling endpoint.

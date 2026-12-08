@@ -42,6 +42,10 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
 
     def send_request(_session, request, **_kwargs):
         sent_requests.append(request)
+        if request.method == "GET":
+            return Mock(
+                status_code=200, json=Mock(return_value={"languages": ["fra", "eng", "spa"]}),
+            )
         return response
 
     monkeypatch.setenv("AIRFLOW__API__INSTANCE_NAME", "test")
@@ -58,8 +62,10 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
     )
     assert submit.execute({"ti": ti}) == "jobs/job-123"
 
-    assert len(sent_requests) == 1
-    request = sent_requests[0]
+    assert len(sent_requests) == 2
+    assert sent_requests[0].method == "GET"
+    assert sent_requests[0].url == "http://quiabo.test/languages"
+    request = sent_requests[1]
     assert request.method == "POST"
     assert request.url == "http://quiabo.test/jobs"
     assert request.headers["Content-Type"] == "application/json"
