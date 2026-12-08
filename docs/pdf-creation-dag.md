@@ -134,6 +134,28 @@ See `process_document` references above.
 
 `POST /jobs` will validate and persist the request, enqueue the work, and return `202 Accepted` with a job ID/status URL. Mokelumne will poll `GET /jobs/:jobid`, likely through a deferrable Airflow operator, until the job succeeds or fails. Successful job responses should include the output PDF path and checksum.
 
+### OCR job timeout and polling
+
+Quiabo returns an `estimated_completion_at` timestamp when an OCR job is submitted. Mokelumne uses this timestamp to calculate the estimated processing duration for each document.
+
+The PDF Creation Dag provides a `timeout_scaling_factor` parameter:
+
+| Parameter | Default | Minimum | Description |
+| --- | --- | --- | --- |
+| `timeout_scaling_factor` | `1.5` | `1.0` | Multiplier applied to the estimated OCR processing duration to determine the job timeout. |
+
+For example, a job with an estimated processing duration of 120 seconds and the default scaling factor of 1.5 will have a timeout of 180 seconds.
+
+The timeout is calculated independently for each document and remains consistent across sensor reschedules.
+
+Polling is handled automatically using exponential backoff, with a configured base polling interval of 15 seconds and a maximum polling interval of one hour, bounded by the remaining sensor timeout.
+
+Quiabo's processing estimate does not account for queue wait times. A larger scaling factor may be necessary when processing large batches or when OCR workers are heavily loaded.
+
+If the sensor times out while waiting for an OCR job, the Airflow task fails. This does not cancel the underlying OCR job in Quiabo.
+
+The `timeout_scaling_factor` parameter replaces the previously configurable `max_poll_interval` and `max_total_poll_time` parameters.
+
 ### Alternatives considered
 **Option A - Dedicated Celery OCR Worker(s):** Create one or more persistent Airflow workers with Tesseract, trained language models and image-processing dependencies configured. These could listen on a dedicated "OCR" queue and can be configured to perform multiple PDF conversions concurrently (we'd want to do some testing to see what type of limitations we have before running into any CPU/memory issues)
 
