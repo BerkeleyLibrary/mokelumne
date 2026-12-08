@@ -505,6 +505,13 @@ class OcrJobSensor(HttpSensor):
             self.job["estimated_processing_seconds"]
             * float(self.timeout_scaling_factor)
         )
+        self.log.info(
+            "OCR job timeout: %.2f seconds "
+            "(estimated processing time: %.2f seconds, scaling factor: %.2f)",
+            self.timeout,
+            self.job["estimated_processing_seconds"],
+            float(self.timeout_scaling_factor),
+        )
         super().pre_execute(context)
 
     @staticmethod
