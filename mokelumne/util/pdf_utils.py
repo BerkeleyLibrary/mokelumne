@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from airflow.exceptions import AirflowException
+from airflow.providers.http.hooks.http import HttpHook
 from airflow.providers.http.operators.http import HttpOperator
 from airflow.providers.http.sensors.http import HttpSensor
 from airflow.sdk import Context, PokeReturnValue
@@ -21,6 +22,7 @@ from requests import Response
 from mokelumne.providers.alma.hooks.alma import AlmaHook
 from mokelumne.util import marc, observability
 
+QUIABO_CONN_ID = "quiabo_default"
 DEFAULT_OCR_LANGUAGES = "eng+spa+fra+ita+deu"
 IMAGE_EXTENSIONS = {".tif", ".tiff", ".jpg", ".jpeg"}
 MAX_DOCUMENT_IMAGES = 99_999_999
@@ -323,12 +325,33 @@ def determine_language(
     return language
 
 
+def get_ocr_languages() -> list[str]:
+    """Fetch the Tesseract languages currently available in Quiabo.
+
+    :returns: Installed Tesseract language codes.
+    :rtype: list[str]
+    """
+    response = HttpHook(
+        method="GET", http_conn_id=QUIABO_CONN_ID,
+    ).run(endpoint="/languages", extra_options={"check_response": False})
+    if response.status_code != HTTPStatus.OK:
+        raise AirflowException(f"Quiabo language lookup returned HTTP {response.status_code}")
+    try:
+        payload = response.json()
+    except ValueError as error:
+        raise AirflowException("Quiabo returned an invalid language list") from error
+    available = payload.get("languages") if isinstance(payload, dict) else None
+    if not isinstance(available, list) or not all(isinstance(code, str) for code in available):
+        raise AirflowException("Quiabo returned an invalid language list")
+    return available
+
+
 class SubmitOcrJobOperator(HttpOperator):
     """Submit prepared document images to Quiabo and return the polling endpoint."""
 
     template_fields = (
         *HttpOperator.template_fields,
-        "document", "language", "file_list_path",
+        "document", "language", "file_list_path", "available_languages",
     )
 
     def __init__(
@@ -337,7 +360,8 @@ class SubmitOcrJobOperator(HttpOperator):
         document: dict[str, str],
         language: str,
         file_list_path: str,
-        http_conn_id: str = "quiabo_default",
+        available_languages: list[str],
+        http_conn_id: str = QUIABO_CONN_ID,
         **kwargs: Any,
     ) -> None:
         """Configure submission without performing runtime work.
@@ -348,6 +372,7 @@ class SubmitOcrJobOperator(HttpOperator):
         :param document: Document to process.
         :param language: Tesseract language codes separated by plus signs.
         :param file_list_path: Path to the prepared Tesseract file list.
+        :param available_languages: Language codes available for this Dag run.
         :param http_conn_id: Airflow connection for Quiabo.
         :param kwargs: Additional Airflow operator arguments.
         """
@@ -358,6 +383,7 @@ class SubmitOcrJobOperator(HttpOperator):
         self.document = document
         self.language = language
         self.file_list_path = file_list_path
+        self.available_languages = available_languages
 
     def request_payload(self) -> dict[str, object]:
         """Build the submission body from the rendered inputs.
@@ -376,6 +402,10 @@ class SubmitOcrJobOperator(HttpOperator):
         :returns: Endpoint for polling the submitted job.
         """
         payload = self.request_payload()
+        requested = cast(list[str], payload["languages"])
+        missing = sorted(set(requested).difference(self.available_languages))
+        if missing:
+            raise AirflowException(f"OCR languages unavailable in Quiabo: {', '.join(missing)}")
         payload["correlation_id"] = observability.task_instance_correlation_id(
             ti=context["ti"],
             instance_name=conf.get("api", "instance_name", fallback="mokelumne"),
@@ -418,7 +448,7 @@ class OcrJobSensor(HttpSensor):
         document: dict[str, str],
         max_poll_interval: int | str = 1,
         max_total_poll_time: int | str = 3,
-        http_conn_id: str = "quiabo_default",
+        http_conn_id: str = QUIABO_CONN_ID,
         **kwargs: Any,
     ) -> None:
         """Configure rescheduled polling with exponential backoff.
