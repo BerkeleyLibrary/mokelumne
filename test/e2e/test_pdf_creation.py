@@ -3,6 +3,7 @@
 import shutil
 from collections.abc import Generator
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -13,6 +14,7 @@ from airflow_client.client.models.dag_run_response import DAGRunResponse
 from airflow_client.client.models.trigger_dag_run_post_body import TriggerDAGRunPostBody
 
 pytestmark = pytest.mark.live_ocr
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 
 
 @pytest.fixture
@@ -33,6 +35,8 @@ def run_pdf_fixture(
     api_client: ApiClient,
     dag_run_id: str,
     language: str,
+    source_subdirectory: str = "pdf_creation/inputs",
+    destination_subdirectory: str = "pdf_creation/outputs",
 ) -> DAGRunResponse:
     """Trigger the fixture Dag, wait for completion, and return its run details."""
     dag_runs = DagRunApi(api_client)
@@ -44,9 +48,9 @@ def run_pdf_fixture(
             logical_date=None,
             conf={
                 "source_volume": "/opt/airflow/test/fixtures",
-                "source_subdirectory": "pdf_creation/inputs",
+                "source_subdirectory": source_subdirectory,
                 "destination_volume": "/opt/airflow/test/fixtures",
-                "destination_subdirectory": "pdf_creation/outputs",
+                "destination_subdirectory": destination_subdirectory,
                 "language": language,
                 "max_resolution": 200,
             },
@@ -93,6 +97,10 @@ def test_unavailable_language_fails_submission(api_client: ApiClient, dag_run_id
     assert run.state == "failed"
 
     tasks = TaskInstanceApi(api_client)
+    lookup = tasks.get_task_instance(
+        dag_id=run.dag_id, dag_run_id=dag_run_id, task_id="fetch_ocr_languages",
+    )
+    assert lookup.state == "success"
     submissions = tasks.get_mapped_task_instances(
         dag_id=run.dag_id, dag_run_id=dag_run_id, task_id="process_document.submit_ocr_job",
     ).task_instances
@@ -105,3 +113,42 @@ def test_unavailable_language_fails_submission(api_client: ApiClient, dag_run_id
                 full_content=True,
             )
             assert f"OCR languages unavailable in Quiabo: {unavailable}" in str(logs.content)
+
+
+@pytest.mark.parametrize(
+    ("has_existing_pdf", "expected_state", "lookup_state"),
+    [
+        pytest.param(False, "failed", "upstream_failed", id="no-documents"),
+        pytest.param(True, "success", "skipped", id="all-skipped"),
+    ],
+)
+def test_run_without_pending_ocr_skips_language_lookup(
+    api_client: ApiClient, dag_run_id: str, has_existing_pdf: bool, expected_state: str,
+    lookup_state: str,
+) -> None:
+    """Avoid the shared HTTP lookup for empty and all-skipped runs."""
+    # Airflow's run IDs do not allow pytest's parameter brackets.
+    dag_run_id = dag_run_id.replace("[", "-").replace("]", "")
+    with TemporaryDirectory(dir=FIXTURES) as directory:
+        root = Path(directory)
+        root.chmod(0o755)
+        source = root / "inputs"
+        destination = root / "outputs"
+        source.mkdir()
+        destination.mkdir()
+        if has_existing_pdf:
+            document = source / "existing"
+            document.mkdir()
+            (document / "page.tif").touch()
+            (destination / "existing.pdf").touch()
+
+        run = run_pdf_fixture(
+            api_client, dag_run_id, "eng",
+            source_subdirectory=str(source.relative_to(FIXTURES)),
+            destination_subdirectory=str(destination.relative_to(FIXTURES)),
+        )
+        assert run.state == expected_state
+        lookup = TaskInstanceApi(api_client).get_task_instance(
+            dag_id=run.dag_id, dag_run_id=dag_run_id, task_id="fetch_ocr_languages",
+        )
+        assert lookup.state == lookup_state

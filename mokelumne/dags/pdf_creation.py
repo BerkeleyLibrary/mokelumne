@@ -145,8 +145,21 @@ def pdf_creation(): # pylint: disable=too-many-locals
 
         return pdf_utils.discover_documents(source_path)
 
+    @task
+    def fetch_ocr_languages(
+        documents: list[pdf_utils.DocumentWorkItem], destination: str,
+    ) -> list[str]:
+        """Fetch one language list for the run when any document needs OCR."""
+        destination_path = Path(destination)
+        if all((destination_path / document["output"]).is_file() for document in documents):
+            raise AirflowSkipException("No documents need OCR.")
+        return pdf_utils.get_ocr_languages()
+
     @task_group
-    def process_document(document: pdf_utils.DocumentWorkItem, run_path: str, destination: str):
+    def process_document(
+        document: pdf_utils.DocumentWorkItem, run_path: str, destination: str,
+        available_languages: list[str],
+    ):
         """Processes a single document directory into a PDF using Quiabo"""
 
         # Labels mapped tasks by their document's containing directory name.
@@ -344,6 +357,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
             document=document,
             language=language,
             file_list_path=file_list,
+            available_languages=available_languages,
         )
         completed_job = pdf_utils.OcrJobSensor(
             task_id="await_job_completion",
@@ -450,6 +464,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
     document_results = process_document.partial(
         run_path=run_path,
         destination=destination_path,
+        available_languages=fetch_ocr_languages(documents, destination_path),
     ).expand(document=documents)
 
     (

@@ -6,7 +6,7 @@ from unittest.mock import Mock, call
 
 import pytest
 import pyvips
-from airflow.sdk.exceptions import AirflowSkipException
+from airflow.sdk.exceptions import AirflowException, AirflowSkipException
 
 from mokelumne.util.pdf_utils import SubmitOcrJobOperator
 from test.conftest import mock_ti
@@ -32,7 +32,6 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
 
     task_function("check_if_processed")(document, str(destination), Mock())
     workspace = task_function("prepare_workspace")(document, str(tmp_path / "run"))
-    language = task_function("determine_language")(document, "eng+fra")
     file_list = task_function("prepare_images")(document, workspace, 200)
     responses = {
         ("GET", "http://quiabo.test/languages"): Mock(
@@ -53,16 +52,27 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("AIRFLOW__API__INSTANCE_NAME", "test")
     monkeypatch.setenv("AIRFLOW_CONN_QUIABO_DEFAULT", "http://quiabo.test")
     monkeypatch.setattr("requests.Session.send", send_request)
+    other_document = {"source": "/source/other", "output": "other.pdf"}
+    available = DAG.get_task("fetch_ocr_languages").python_callable(
+        [document, other_document], str(destination),
+    )
     submit = SubmitOcrJobOperator(
         task_id="submit", document=document,
-        language=language, file_list_path=file_list,
+        language=task_function("determine_language")(document, "eng+fra"),
+        file_list_path=file_list,
+        available_languages=available,
+    )
+    rejected = SubmitOcrJobOperator(
+        task_id="reject", document=other_document, language="eng+deu",
+        file_list_path=file_list, available_languages=available,
     )
 
-    ti = mock_ti(
+    assert submit.execute({"ti": mock_ti(
         dag_id="pdf_creation", run_id="test_run",
         task_id="process_document.submit_ocr_job", map_index=1,
-    )
-    assert submit.execute({"ti": ti}) == "jobs/job-123"
+    )}) == "jobs/job-123"
+    with pytest.raises(AirflowException, match="unavailable in Quiabo: deu"):
+        rejected.execute({})
 
     assert len(sent_requests) == 2
     assert sent_requests[0].method == "GET"
@@ -76,9 +86,26 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
         "languages": ["eng", "fra"],
         "correlation_id": "test/pdf_creation/test_run/process_document.submit_ocr_job/1",
     }
-    image_path = Path(workspace) / "00000001.tif"
-    assert Path(file_list).read_text(encoding="utf-8") == f"{image_path}\n"
-    assert image_path.is_file()
+    assert Path(file_list).read_text(encoding="utf-8") == f"{workspace}/00000001.tif\n"
+    assert (Path(workspace) / "00000001.tif").is_file()
+
+
+@pytest.mark.parametrize("existing_outputs", [(), ("existing.pdf",)], ids=["empty", "all-skipped"])
+def test_fetch_ocr_languages_skips_without_pending_documents(
+    tmp_path: Path, monkeypatch, existing_outputs: tuple[str, ...],
+) -> None:
+    """Avoid contacting Quiabo for an empty run or a run with all PDFs already present."""
+    lookup = Mock()
+    monkeypatch.setattr("mokelumne.util.pdf_utils.get_ocr_languages", lookup)
+    documents = []
+    for filename in existing_outputs:
+        (tmp_path / filename).touch()
+        documents.append({"source": "/source/existing", "output": filename})
+
+    fetch = DAG.get_task("fetch_ocr_languages").python_callable
+    with pytest.raises(AirflowSkipException, match="No documents need OCR"):
+        fetch(documents, str(tmp_path))
+    lookup.assert_not_called()
 
 
 def test_existing_pdf_records_status_and_skips(tmp_path: Path) -> None:
@@ -132,3 +159,7 @@ def test_language_and_images_can_run_in_parallel() -> None:
     assert language.task_id not in images.get_flat_relative_ids(upstream=True)
     assert images.task_id not in language.get_flat_relative_ids(upstream=True)
     assert {language.task_id, images.task_id} <= request.upstream_task_ids
+    lookup = DAG.get_task("fetch_ocr_languages")
+    assert request.available_languages.operator is lookup
+    assert "available_languages" in request.template_fields
+    assert lookup.task_group is DAG.task_group

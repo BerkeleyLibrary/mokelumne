@@ -8,7 +8,7 @@ import pytest
 from airflow.exceptions import AirflowException
 from requests import Response
 
-from mokelumne.util.pdf_utils import SubmitOcrJobOperator
+from mokelumne.util.pdf_utils import SubmitOcrJobOperator, get_ocr_languages
 
 
 @pytest.fixture
@@ -16,7 +16,7 @@ def operator() -> SubmitOcrJobOperator:
     """Configure a submission with ordinary document inputs."""
     return SubmitOcrJobOperator(
         task_id="submit", document={"source": "/src/a", "output": "a.pdf"},
-        language="eng+fra", file_list_path="/run/filelist.txt",
+        language="eng+fra", file_list_path="/run/filelist.txt", available_languages=["eng", "fra"],
     )
 
 
@@ -56,14 +56,6 @@ def test_invalid_response_is_rejected(operator, status_code, payload) -> None:
     ("status", "body", "message"),
     [
         pytest.param(
-            HTTPStatus.OK, b'{"languages": ["eng"]}', "unavailable in Quiabo: deu, fra",
-            id="missing-requested-languages",
-        ),
-        pytest.param(
-            HTTPStatus.OK, b'{"languages": []}', "unavailable in Quiabo: deu, eng, fra",
-            id="empty-language-list",
-        ),
-        pytest.param(
             HTTPStatus.OK, b'{"languages": ["eng", null]}', "invalid language list",
             id="non-string-language-code",
         ),
@@ -78,26 +70,45 @@ def test_invalid_response_is_rejected(operator, status_code, payload) -> None:
         ),
     ],
 )
-def test_language_lookup_failure_prevents_submission(
+def test_invalid_language_lookup_is_rejected(
     monkeypatch, status: HTTPStatus, body: bytes, message: str,
 ) -> None:
-    """Fail before attempting a POST when languages are missing or unverifiable."""
+    """Reject unsuccessful lookups and invalid response bodies."""
     response = Response()
     response.status_code = status
     response.raw = BytesIO(body)
     response.reason = status.phrase
     send = Mock(return_value=response)
     monkeypatch.setattr("requests.Session.send", send)
-    monkeypatch.setenv("AIRFLOW_CONN_TEST_QUIABO", "http://quiabo.test")
-    submit = SubmitOcrJobOperator(
-        task_id="submit", document={}, language="eng+fra+deu+fra",
-        file_list_path="/work/images.txt", http_conn_id="test_quiabo",
-    )
+    monkeypatch.setenv("AIRFLOW_CONN_QUIABO_DEFAULT", "http://quiabo.test")
 
     with pytest.raises(AirflowException, match=message):
-        submit.execute({"ti": Mock()})
+        get_ocr_languages()
 
     send.assert_called_once()
     request = send.call_args.args[0]
     assert (request.method, request.url) == ("GET", "http://quiabo.test/languages")
 
+
+@pytest.mark.parametrize(
+    ("available", "missing"),
+    [
+        pytest.param(["eng"], "deu, fra", id="missing-requested-languages"),
+        pytest.param([], "deu, eng, fra", id="empty-language-list"),
+    ],
+)
+def test_unavailable_languages_prevent_submission(
+    monkeypatch, available: list[str], missing: str,
+) -> None:
+    """Fail before attempting a POST when the run's list lacks requested languages."""
+    send = Mock()
+    monkeypatch.setattr("requests.Session.send", send)
+    submit = SubmitOcrJobOperator(
+        task_id="submit", document={}, language="eng+fra+deu+fra",
+        file_list_path="/work/images.txt", available_languages=available,
+    )
+
+    with pytest.raises(AirflowException, match=f"unavailable in Quiabo: {missing}"):
+        submit.execute({"ti": Mock()})
+
+    send.assert_not_called()
