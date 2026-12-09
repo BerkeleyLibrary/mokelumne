@@ -34,19 +34,21 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
     workspace = task_function("prepare_workspace")(document, str(tmp_path / "run"))
     language = task_function("determine_language")(document, "eng+fra")
     file_list = task_function("prepare_images")(document, workspace, 200)
-    response = Mock(status_code=202)
-    response.json.return_value = {
-        "job_id": "job-123", "job_status": "jobs/job-123", "status": "PENDING",
+    responses = {
+        ("GET", "http://quiabo.test/languages"): Mock(
+            status_code=200, json=Mock(return_value={"languages": ["fra", "eng", "spa"]}),
+        ),
+        ("POST", "http://quiabo.test/jobs"): Mock(
+            status_code=202, json=Mock(return_value={
+                "job_id": "job-123", "job_status": "jobs/job-123", "status": "PENDING",
+            }),
+        ),
     }
     sent_requests = []
 
     def send_request(_session, request, **_kwargs):
         sent_requests.append(request)
-        if request.method == "GET":
-            return Mock(
-                status_code=200, json=Mock(return_value={"languages": ["fra", "eng", "spa"]}),
-            )
-        return response
+        return responses[request.method, request.url]
 
     monkeypatch.setenv("AIRFLOW__API__INSTANCE_NAME", "test")
     monkeypatch.setenv("AIRFLOW_CONN_QUIABO_DEFAULT", "http://quiabo.test")
