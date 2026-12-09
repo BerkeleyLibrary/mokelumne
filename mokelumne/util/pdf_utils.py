@@ -372,7 +372,7 @@ class SubmitOcrJobOperator(HttpOperator):
         :param document: Document to process.
         :param language: Tesseract language codes separated by plus signs.
         :param file_list_path: Path to the prepared Tesseract file list.
-        :param available_languages: Language codes fetched for the Dag run.
+        :param available_languages: Language codes available for this Dag run.
         :param http_conn_id: Airflow connection for Quiabo.
         :param kwargs: Additional Airflow operator arguments.
         """
