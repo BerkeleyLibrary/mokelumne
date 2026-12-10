@@ -1,4 +1,4 @@
-"""Run the pdf_creation DAG using fixture data."""
+"""Run the parent and child PDF Dags using local OCR fixtures."""
 
 import shutil
 from collections.abc import Generator
@@ -12,6 +12,9 @@ from airflow_client.client.api.dag_run_api import DagRunApi
 from airflow_client.client.api.task_instance_api import TaskInstanceApi
 from airflow_client.client.models.dag_run_response import DAGRunResponse
 from airflow_client.client.models.trigger_dag_run_post_body import TriggerDAGRunPostBody
+
+from mokelumne.plugins.static_files.helpers import static_file_path
+from mokelumne.util.pdf_batches import CHILD_DAG, child_run_id
 
 pytestmark = pytest.mark.live_ocr
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
@@ -37,11 +40,12 @@ def run_pdf_fixture(
     language: str,
     source_subdirectory: str = "pdf_creation/inputs",
     destination_subdirectory: str = "pdf_creation/outputs",
+    batch_size: int = 100,
 ) -> DAGRunResponse:
     """Trigger the fixture Dag, wait for completion, and return its run details."""
     dag_runs = DagRunApi(api_client)
     run = dag_runs.trigger_dag_run(
-        dag_id="pdf_creation",
+        dag_id="create_pdfs",
         trigger_dag_run_post_body=TriggerDAGRunPostBody(
             dag_run_id=dag_run_id,
             note=f"Created by pytest: {dag_run_id}",
@@ -53,40 +57,53 @@ def run_pdf_fixture(
                 "destination_subdirectory": destination_subdirectory,
                 "language": language,
                 "max_resolution": 200,
+                "batch_size": batch_size,
             },
         ),
     )
-    assert run.dag_id == "pdf_creation"
+    assert run.dag_id == "create_pdfs"
     assert run.dag_run_id == dag_run_id
 
     dag_runs.wait_dag_run_until_finished(
-        dag_id="pdf_creation", dag_run_id=dag_run_id,
-        interval=1, _request_timeout=180.0,
+        dag_id="create_pdfs", dag_run_id=dag_run_id,
+        interval=2, _request_timeout=360.0,
     )
-    return dag_runs.get_dag_run(dag_id="pdf_creation", dag_run_id=dag_run_id)
+    return dag_runs.get_dag_run(dag_id="create_pdfs", dag_run_id=dag_run_id)
 
 
-@pytest.fixture
-def completed_pdf_run(
-    api_client: ApiClient,
-    dag_run_id: str,
-    clean_generated_outputs: None,
-) -> DAGRunResponse:
-    """Run the PDF fixtures with English OCR enabled."""
-    return run_pdf_fixture(api_client, dag_run_id, "eng")
-
-
-@pytest.mark.usefixtures("completed_pdf_run")
-def test_create_pdf_from_fixtures() -> None:
-    """Write only the successful PDF alongside the pre-existing skipped PDF."""
-    outputs = Path(__file__).resolve().parents[1] / "fixtures/pdf_creation/outputs"
+@pytest.mark.usefixtures("clean_generated_outputs")
+def test_create_pdf_from_fixtures(api_client: ApiClient, dag_run_id: str) -> None:
+    """Publish a combined report for successful, skipped and failed OCR documents."""
+    run = run_pdf_fixture(api_client, dag_run_id, "eng")
+    assert run.state == "failed"
+    outputs = FIXTURES / "pdf_creation/outputs"
     assert {output.name for output in outputs.iterdir()} == {"successful.pdf", "skipped.pdf"}
-    assert all(output.is_file() for output in outputs.iterdir())
+    assert (outputs / "successful.pdf").read_bytes().startswith(b"%PDF-")
+    report = static_file_path(Path(run.dag_id) / dag_run_id / "index.html").read_text()
+    assert "3 total: 1 published, 1 skipped, 1 failed" in report
+    assert "OCR_JOB_FAILED" in report
 
 
-def test_fixture_run_failed(completed_pdf_run: DAGRunResponse) -> None:
-    """Fail the run because the fixtures include a Tesseract processing error."""
-    assert completed_pdf_run.state == "failed"
+def test_next_batch_runs_after_ocr_failure(api_client: ApiClient, dag_run_id: str) -> None:
+    """A terminal failure in batch one permits batch two to publish its PDF."""
+    with TemporaryDirectory(dir=FIXTURES) as directory:
+        root = Path(directory)
+        root.chmod(0o755)
+        source, destination = root / "inputs", root / "outputs"
+        destination.mkdir()
+        fixtures = FIXTURES / "pdf_creation/inputs"
+        shutil.copytree(fixtures / "tesseract-failure", source / "a-fails")
+        shutil.copytree(fixtures / "successful", source / "b-succeeds")
+        run = run_pdf_fixture(api_client, dag_run_id, "eng", str(source.relative_to(FIXTURES)),
+                              str(destination.relative_to(FIXTURES)), batch_size=1)
+        assert run.state == "failed"
+        assert (destination / "b-succeeds.pdf").read_bytes().startswith(b"%PDF-")
+        runs = DagRunApi(api_client)
+        first, second = [runs.get_dag_run(dag_id=CHILD_DAG, dag_run_id=child_run_id(dag_run_id, n))
+                         for n in (1, 2)]
+        assert (first.state, second.state) == ("failed", "success")
+        assert first.end_date is not None and second.start_date is not None
+        assert first.end_date <= second.start_date
 
 
 @pytest.mark.usefixtures("clean_generated_outputs")
@@ -98,57 +115,56 @@ def test_unavailable_language_fails_submission(api_client: ApiClient, dag_run_id
 
     tasks = TaskInstanceApi(api_client)
     lookup = tasks.get_task_instance(
-        dag_id=run.dag_id, dag_run_id=dag_run_id, task_id="fetch_ocr_languages",
+        dag_id=CHILD_DAG, dag_run_id=child_run_id(dag_run_id, 1), task_id="fetch_ocr_languages",
     )
     assert lookup.state == "success"
     submissions = tasks.get_mapped_task_instances(
-        dag_id=run.dag_id, dag_run_id=dag_run_id, task_id="process_document.submit_ocr_job",
+        dag_id=CHILD_DAG, dag_run_id=child_run_id(dag_run_id, 1), task_id="process_document.submit_ocr_job",
     ).task_instances
     assert sorted(submission.state for submission in submissions) == ["failed", "failed", "skipped"]
     for submission in submissions:
         if submission.state == "failed":
             logs = tasks.get_log(
-                dag_id=run.dag_id, dag_run_id=dag_run_id, task_id=submission.task_id,
+                dag_id=CHILD_DAG, dag_run_id=child_run_id(dag_run_id, 1), task_id=submission.task_id,
                 try_number=submission.try_number, map_index=submission.map_index,
                 full_content=True,
             )
             assert f"OCR languages unavailable in Quiabo: {unavailable}" in str(logs.content)
 
 
-@pytest.mark.parametrize(
-    ("has_existing_pdf", "expected_state", "lookup_state"),
-    [
-        pytest.param(False, "failed", "upstream_failed", id="no-documents"),
-        pytest.param(True, "success", "skipped", id="all-skipped"),
-    ],
-)
-def test_run_without_pending_ocr_skips_language_lookup(
-    api_client: ApiClient, dag_run_id: str, has_existing_pdf: bool, expected_state: str,
-    lookup_state: str,
-) -> None:
-    """Avoid the shared HTTP lookup for empty and all-skipped runs."""
-    # Airflow's run IDs do not allow pytest's parameter brackets.
-    dag_run_id = dag_run_id.replace("[", "-").replace("]", "")
+def test_no_documents_fails_discovery(api_client: ApiClient, dag_run_id: str) -> None:
+    """Fail the parent without dispatching an empty batch."""
     with TemporaryDirectory(dir=FIXTURES) as directory:
         root = Path(directory)
         root.chmod(0o755)
-        source = root / "inputs"
-        destination = root / "outputs"
+        subdir = str(root.relative_to(FIXTURES))
+        run = run_pdf_fixture(api_client, dag_run_id, "eng", subdir, subdir)
+        assert run.state == "failed"
+        dispatch = TaskInstanceApi(api_client).get_task_instance(
+            dag_id=run.dag_id, dag_run_id=dag_run_id, task_id="dispatch_batches",
+        )
+        assert dispatch.state == "upstream_failed"
+
+
+def test_all_skipped_batches(api_client: ApiClient, dag_run_id: str) -> None:
+    """Run two child batches and publish their skipped outcomes without contacting OCR."""
+    with TemporaryDirectory(dir=FIXTURES) as directory:
+        root = Path(directory)
+        root.chmod(0o755)
+        source, destination = root / "inputs", root / "outputs"
         source.mkdir()
         destination.mkdir()
-        if has_existing_pdf:
-            document = source / "existing"
+        for name in ("a", "b"):
+            document = source / name
             document.mkdir()
             (document / "page.tif").touch()
-            (destination / "existing.pdf").touch()
-
-        run = run_pdf_fixture(
-            api_client, dag_run_id, "eng",
-            source_subdirectory=str(source.relative_to(FIXTURES)),
-            destination_subdirectory=str(destination.relative_to(FIXTURES)),
-        )
-        assert run.state == expected_state
-        lookup = TaskInstanceApi(api_client).get_task_instance(
-            dag_id=run.dag_id, dag_run_id=dag_run_id, task_id="fetch_ocr_languages",
-        )
-        assert lookup.state == lookup_state
+            (destination / f"{name}.pdf").touch()
+        run = run_pdf_fixture(api_client, dag_run_id, "eng", str(source.relative_to(FIXTURES)),
+                              str(destination.relative_to(FIXTURES)), batch_size=1)
+        assert run.state == "success"
+        for number in (1, 2):
+            lookup = TaskInstanceApi(api_client).get_task_instance(
+                dag_id=CHILD_DAG, dag_run_id=child_run_id(dag_run_id, number),
+                task_id="fetch_ocr_languages",
+            )
+            assert lookup.state == "skipped"

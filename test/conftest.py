@@ -12,6 +12,8 @@ import pytest
 
 from airflow.sdk.types import TaskInstance
 
+from mokelumne.util import pdf_batches as batches
+
 GOBI_DAG_VARIABLES = {
     "process_gobi_orders_input_dir": "/opt/airflow/files/gobi/in",
     "process_gobi_orders_output_dir": "/opt/airflow/files/gobi/out",
@@ -95,3 +97,16 @@ def mock_ti(**kwargs):
     ti.xcom_pull.side_effect = lambda task_ids=None, key="return_value", **kwargs: xcom_store.get(key)
 
     return ti
+
+
+@pytest.fixture(name="pdf_batch_plan")
+def batch_fixture(tmp_path):
+    """Provide three ordered single-document manifests on shared test scratch."""
+    parent, source = tmp_path / "run", tmp_path / "source"
+    parent.mkdir()
+    source.mkdir()
+    for name in ("b", "a", "c"):
+        (source / name).mkdir()
+        (source / name / "page.jpg").touch()
+    batches.write_manifests(parent, source, 1, 3)
+    return parent, source

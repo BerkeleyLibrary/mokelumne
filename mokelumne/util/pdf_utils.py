@@ -1,12 +1,14 @@
 """Utilities and Airflow integrations for PDF creation."""
 
 import hashlib
+import json
 import re
 import shutil
 from collections.abc import Iterable
 from datetime import timedelta
 from http import HTTPStatus
 from pathlib import Path
+from time import time
 from typing import Any, cast
 
 from airflow.exceptions import AirflowException
@@ -15,18 +17,20 @@ from airflow.providers.http.operators.http import HttpOperator
 from airflow.providers.http.sensors.http import HttpSensor
 from airflow.sdk import Context, PokeReturnValue
 from airflow.sdk.configuration import conf
+from airflow.sdk.exceptions import AirflowSensorTimeout
 from celery.states import ALL_STATES, READY_STATES
 import pyvips  # type: ignore[import-untyped]
 from requests import Response
 
 from mokelumne.providers.alma.hooks.alma import AlmaHook
-from mokelumne.util import marc, observability
+from mokelumne.util import marc, observability, storage
 
 QUIABO_CONN_ID = "quiabo_default"
 DEFAULT_OCR_LANGUAGES = "eng+spa+fra+ita+deu"
 IMAGE_EXTENSIONS = {".tif", ".tiff", ".jpg", ".jpeg"}
 MAX_DOCUMENT_IMAGES = 99_999_999
 MM_PER_INCH = 25.4
+JOB_RECORD = ".ocr-job.json"
 
 DocumentWorkItem = dict[str, str]
 
@@ -89,38 +93,7 @@ def normalize_results(results: dict | Iterable[dict] | None) -> list[dict]:
 def validate_source_structure(source_path: Path) -> None:
     """Validate the source directory structure for PDF creation."""
 
-    source_entries = list(source_path.iterdir())
-
-    root_images = [
-        path
-        for path in source_entries
-        if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS
-    ]
-
-    # Thou shalt not have images in the root path!
-    if root_images:
-        raise ValueError(f"Source directory contains TIFF/JPEG files: {source_path}")
-
-    document_dirs = [
-        path
-        for path in source_entries
-        if path.is_dir()
-    ]
-
-    # Thou shalt not have nested subdirectories!!
-    for document_dir in document_dirs:
-        nested_image_dirs = _directories_with_images(document_dir)
-
-        if nested_image_dirs:
-            raise ValueError(
-                f"Document directory contains nested TIFF/JPEG directories: {document_dir}"
-            )
-
-    valid_document_dirs = _directories_with_images(source_path)
-
-    # Thou shalt contain at least one subdirectory with TIFFs or JPEGs!!!
-    if not valid_document_dirs:
-        raise ValueError(f"No TIFF/JPEG document directories found: {source_path}")
+    discover_documents(source_path)
 
 
 def validate_pdf(pdf_path: Path, sha256_hash: str) -> tuple[bool, str | None]:
@@ -161,35 +134,30 @@ def publish_pdf(pdf_path: Path, destination_path: Path) -> Path:
 def discover_documents(source_path: Path) -> list[DocumentWorkItem]:
     """Build work items for document subdirectories in the source directory."""
 
-    # TODO: Consider natural sorting if document directory names require it.
-    document_dirs = sorted(_directories_with_images(source_path))
-
-    work_items = [
-        {
-            "source": str(document_dir),
-            "output": f"{document_dir.name}.pdf",
-        }
-        for document_dir in document_dirs
-    ]
-
-    return work_items
-
-
-def _directories_with_images(source_path: Path) -> list[Path]:
-    """Return immediate subdirectories containing TIFF/JPEG images."""
-
-    return [
-        path
-        for path in source_path.iterdir()
-        if (
-            path.is_dir()
-            and any(
-                child.is_file()
-                and child.suffix.lower() in IMAGE_EXTENSIONS
-                for child in path.iterdir()
-            )
-        )
-    ]
+    documents = []
+    for path in sorted(source_path.iterdir()):
+        if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
+            raise ValueError(f"Source directory contains TIFF/JPEG files: {source_path}")
+        if path.is_symlink():
+            raise ValueError(f"Symlink in source directory: {path}")
+        if not path.is_dir():
+            continue
+        has_images = False
+        for entry in path.iterdir():
+            if entry.is_symlink():
+                raise ValueError(f"Symlink in document directory: {entry}")
+            if entry.is_file() and entry.suffix.lower() in IMAGE_EXTENSIONS:
+                has_images = True
+            if entry.is_dir() and any(
+                item.is_file() and item.suffix.lower() in IMAGE_EXTENSIONS
+                for item in entry.iterdir()
+            ):
+                raise ValueError(f"Document directory contains nested TIFF/JPEG directories: {path}")
+        if has_images:
+            documents.append({"source": str(path), "output": f"{path.name}.pdf"})
+    if not documents:
+        raise ValueError(f"No TIFF/JPEG document directories found: {source_path}")
+    return documents
 
 
 def output_exists(destination_path: Path, output_filename: str) -> bool:
@@ -213,7 +181,12 @@ def prepare_workspace(run_path: Path, document_name: str) -> Path:
 
     workspace_path = run_path / document_name
 
+    if workspace_path.resolve() != workspace_path.absolute():
+        raise ValueError(f"Unsafe workspace path: {workspace_path}")
     if workspace_path.exists():
+        record = workspace_path / JOB_RECORD
+        if record.exists() and not job_finished(record):
+            raise ValueError(f"Workspace has an outstanding OCR submission: {workspace_path}")
         shutil.rmtree(workspace_path)
 
     workspace_path.mkdir(parents=True)
@@ -228,7 +201,7 @@ def _source_images(source_path: Path) -> list[Path]:
         path
         for path in source_path.iterdir()
         if (
-            path.is_file()
+            not path.is_symlink() and path.is_file()
             and not path.name.startswith(".")
             and path.suffix.lower() in IMAGE_EXTENSIONS
         )
@@ -346,6 +319,22 @@ def get_ocr_languages() -> list[str]:
     return available
 
 
+def job_finished(record: Path) -> bool:
+    """Confirm an OCR submission finished before removing its workspace."""
+    data = json.loads(record.read_text(encoding="utf-8") or "{}")
+    if data.get("finished"):
+        return True
+    if not data.get("endpoint"):
+        return False
+    response = HttpHook(method="GET", http_conn_id=QUIABO_CONN_ID).run(
+        endpoint=data["endpoint"], extra_options={"timeout": 30},
+    )
+    if response.json()["status"] not in READY_STATES:
+        return False
+    storage.atomic_write_text(record, json.dumps(dict(data, finished=True)))
+    return True
+
+
 class SubmitOcrJobOperator(HttpOperator):
     """Submit prepared document images to Quiabo and return the polling endpoint."""
 
@@ -370,16 +359,23 @@ class SubmitOcrJobOperator(HttpOperator):
         so that it's available for templating (e.g. via map_index_template).
 
         :param document: Document to process.
+        :type document: dict[str, str]
         :param language: Tesseract language codes separated by plus signs.
+        :type language: str
         :param file_list_path: Path to the prepared Tesseract file list.
+        :type file_list_path: str
         :param available_languages: Language codes available for this Dag run.
+        :type available_languages: list[str]
         :param http_conn_id: Airflow connection for Quiabo.
-        :param kwargs: Additional Airflow operator arguments.
+        :type http_conn_id: str
+        :param **kwargs: Additional Airflow operator arguments.
+        :type **kwargs: Any
         """
         super().__init__(
             method="POST", endpoint="/jobs", http_conn_id=http_conn_id,
             deferrable=False, **kwargs,
         )
+        self.extra_options = dict(self.extra_options, check_response=False)
         self.document = document
         self.language = language
         self.file_list_path = file_list_path
@@ -399,7 +395,9 @@ class SubmitOcrJobOperator(HttpOperator):
         """Submit the JSON payload using the inherited HTTP machinery.
 
         :param context: Airflow task execution context.
+        :type context: Context
         :returns: Endpoint for polling the submitted job.
+        :rtype: str
         """
         payload = self.request_payload()
         requested = cast(list[str], payload["languages"])
@@ -411,17 +409,38 @@ class SubmitOcrJobOperator(HttpOperator):
             instance_name=conf.get("api", "instance_name", fallback="mokelumne"),
         )
         self.request_kwargs["json"] = payload
-        return cast(str, super().execute(context))
+        record = Path(self.file_list_path).parent / JOB_RECORD
+        # Record intent before POST. A lost reply can leave a live job with an unknown ID.
+        try:
+            record.touch(exist_ok=False)
+        except FileExistsError:
+            previous = json.loads(record.read_text(encoding="utf-8") or "{}")
+            if previous.get("endpoint"):
+                return str(previous["endpoint"])
+            raise AirflowException(f"Previous OCR submission is unconfirmed: {record}") from None
+        submitted = time()
+        endpoint = cast(str, super().execute(context))
+        data = {"submitted": submitted, "endpoint": endpoint}
+        storage.atomic_write_text(record, json.dumps(data))
+        return endpoint
 
     def process_response(self, context: Context, response: Any) -> str:
         """Validate Quiabo's submission response and extract its polling endpoint.
 
         :param context: Airflow task execution context.
+        :type context: Context
         :param response: HTTP response from Quiabo.
+        :type response: Any
         :returns: Endpoint for polling the submitted job.
+        :rtype: str
         """
+        if response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY:
+            # Quiabo rejects validation errors before queueing a job.
+            (Path(self.file_list_path).parent / JOB_RECORD).unlink(missing_ok=True)
         if response.status_code != HTTPStatus.ACCEPTED:
-            raise AirflowException("Quiabo returned an invalid job submission response")
+            raise AirflowException(
+                f"Quiabo returned an invalid job submission response (HTTP {response.status_code})"
+            )
         payload = response.json()
         if not (
             isinstance(payload, dict)
@@ -439,6 +458,7 @@ class OcrJobSensor(HttpSensor):
 
     template_fields = (
         *HttpSensor.template_fields, "document", "max_poll_interval", "max_total_poll_time",
+        "file_list_path",
     )
 
     def __init__(
@@ -447,18 +467,27 @@ class OcrJobSensor(HttpSensor):
         endpoint: str,
         document: dict[str, str],
         max_poll_interval: int | str = 1,
-        max_total_poll_time: int | str = 3,
+        max_total_poll_time: int | str = 2,
+        file_list_path: str | None = None,
         http_conn_id: str = QUIABO_CONN_ID,
         **kwargs: Any,
     ) -> None:
         """Configure rescheduled polling with exponential backoff.
 
         :param endpoint: Job status endpoint returned by submission.
+        :type endpoint: str
         :param document: Document associated with the job, used for mapped task labels.
+        :type document: dict[str, str]
         :param max_poll_interval: Maximum interval between polls, in hours.
+        :type max_poll_interval: int | str
         :param max_total_poll_time: Maximum polling duration, in days.
+        :type max_total_poll_time: int | str
+        :param file_list_path: Prepared image list next to the durable submission record.
+        :type file_list_path: str | None
         :param http_conn_id: Airflow connection for Quiabo.
-        :param kwargs: Additional Airflow sensor arguments.
+        :type http_conn_id: str
+        :param **kwargs: Additional Airflow sensor arguments.
+        :type **kwargs: Any
         """
         super().__init__(
             endpoint=endpoint, http_conn_id=http_conn_id,
@@ -469,15 +498,36 @@ class OcrJobSensor(HttpSensor):
         self.document = document
         self.max_poll_interval = max_poll_interval
         self.max_total_poll_time = max_total_poll_time
+        self.file_list_path = file_list_path
 
     def pre_execute(self, context: Context) -> None:
         """Apply rendered polling limits before each execution.
 
         :param context: Airflow task execution context.
+        :type context: Context
         """
         self.max_wait = timedelta(hours=int(self.max_poll_interval))
-        self.timeout = timedelta(days=int(self.max_total_poll_time)).total_seconds()
+        days = int(self.max_total_poll_time)
+        if days not in (1, 2):
+            raise ValueError("max_total_poll_time must be one or two days")
+        self.timeout = timedelta(days=days).total_seconds()
+        if self.file_list_path:
+            record = Path(self.file_list_path).parent / JOB_RECORD
+            submitted = json.loads(record.read_text(encoding="utf-8"))["submitted"]
+            remaining = submitted + self.timeout - time()
+            if remaining <= 0:
+                raise AirflowSensorTimeout("OCR job exceeded its polling deadline since submission")
+            self.max_wait = min(self.max_wait, timedelta(seconds=remaining))
         super().pre_execute(context)
+
+    def poke(self, context: Context) -> bool | PokeReturnValue:
+        """Remember confirmed completion so retention survives Quiabo result expiry."""
+        result = super().poke(context)
+        if result and self.file_list_path:
+            record = Path(self.file_list_path).parent / JOB_RECORD
+            data = json.loads(record.read_text(encoding="utf-8"))
+            storage.atomic_write_text(record, json.dumps(dict(data, finished=True)))
+        return result
 
     @staticmethod
     def check_job_completion(response: Response) -> PokeReturnValue:

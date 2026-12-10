@@ -1,14 +1,13 @@
 """Tests for the PDF cleanup DAG."""
 
-import pytest
-
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 from unittest.mock import Mock
+
+import pytest
 
 from test.util.dag_helper import get_dag
 
-DAG = get_dag("pdf_creation_cleanup")
+DAG = get_dag("clean_up_create_pdfs")
 
 
 class TestPdfCleanup:
@@ -120,7 +119,7 @@ class TestPdfCleanup:
         assert ti.xcom_pull.call_count == 2
 
         ti.xcom_pull.assert_any_call(
-            dag_id="pdf_creation",
+            dag_id="create_pdfs",
             run_id="run_1",
             task_ids="prepare_run_directory",
             key="return_value",
@@ -128,7 +127,7 @@ class TestPdfCleanup:
         )
 
         ti.xcom_pull.assert_any_call(
-            dag_id="pdf_creation",
+            dag_id="create_pdfs",
             run_id="run_2",
             task_ids="prepare_run_directory",
             key="return_value",
@@ -247,11 +246,18 @@ class TestPdfCleanup:
         run_2 = scratch_base / "run_2"
         run_1.mkdir()
         run_2.mkdir()
+        for run in (run_1, run_2):
+            (run / "batches").mkdir()
+            (run / "batches/count").write_text("0")
 
         monkeypatch.setitem(
             task.__globals__,
             "get_current_context",
-            lambda: {"params": {"dry_run": False}},
+            lambda: {
+                "params": {"dry_run": False},
+                "ti": Mock(get_dagrun_state=Mock(return_value="success"),
+                           get_dr_count=Mock(return_value=0)),
+            },
         )
 
         variable = Mock()
@@ -320,11 +326,17 @@ class TestPdfCleanup:
 
         run_directory = scratch_base / "run_1"
         run_directory.mkdir()
+        (run_directory / "batches").mkdir()
+        (run_directory / "batches/count").write_text("0")
 
         monkeypatch.setitem(
             task.__globals__,
             "get_current_context",
-            lambda: {"params": {"dry_run": True}},
+            lambda: {
+                "params": {"dry_run": True},
+                "ti": Mock(get_dagrun_state=Mock(return_value="success"),
+                           get_dr_count=Mock(return_value=0)),
+            },
         )
 
         variable = Mock()
@@ -395,7 +407,11 @@ class TestPdfCleanup:
         monkeypatch.setitem(
             task.__globals__,
             "get_current_context",
-            lambda: {"params": {"dry_run": False}},
+            lambda: {
+                "params": {"dry_run": False},
+                "ti": Mock(get_dagrun_state=Mock(return_value="success"),
+                           get_dr_count=Mock(return_value=0)),
+            },
         )
 
         variable = Mock()

@@ -6,16 +6,19 @@ from datetime import datetime
 from pathlib import Path
 
 import requests
+from airflow.sdk import BaseHook
 
 logger = logging.getLogger(__name__)
 
 
-def get_api_session() -> tuple[str, requests.Session]:
+def get_api_session(conn_id: str = "airflow_api") -> tuple[str, requests.Session]:
     """Create an authenticated session for the Airflow REST API."""
-    from airflow.sdk.bases.hook import BaseHook
-
-    conn = BaseHook.get_connection("airflow_api")
-    base_url = f"{conn.host}:{conn.port}"
+    conn = BaseHook.get_connection(conn_id)
+    base_url = str(conn.host)
+    if "://" not in base_url:
+        base_url = f"{conn.schema or 'http'}://{base_url}"
+    if conn.port:
+        base_url = f"{base_url}:{conn.port}"
 
     session = requests.Session()
 
@@ -42,21 +45,19 @@ def find_cleanup_runs(cutoff: datetime, lookback: datetime) -> list[str]:
     eligible_runs = []
 
     # Fetch DAG runs completed within the cleanup window
-    cursor = None
+    cursor = ""
 
     with session:
         while True:
-            params = {
+            params: dict[str, str | int] = {
                 "limit": 100,
                 "end_date_lte": cutoff.isoformat(),
                 "end_date_gte": lookback.isoformat(),
+                "cursor": cursor,
             }
 
-            if cursor:
-                params["cursor"] = cursor
-
             response = session.get(
-                f"{base_url}/api/v2/dags/pdf_creation/dagRuns",
+                f"{base_url}/api/v2/dags/create_pdfs/dagRuns",
                 params=params,
                 timeout=30,
             )

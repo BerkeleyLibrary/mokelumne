@@ -112,3 +112,13 @@ def test_unavailable_languages_prevent_submission(
         submit.execute({"ti": Mock()})
 
     send.assert_not_called()
+
+
+def test_rejected_submission_leaves_scratch_eligible(operator, tmp_path):
+    """Quiabo's validation rejection confirms it did not enqueue this file list."""
+    operator.file_list_path = str(tmp_path / "filelist.txt")
+    record = tmp_path / ".ocr-job.json"
+    record.touch()
+    with pytest.raises(AirflowException, match="422"):
+        operator.process_response({}, Mock(status_code=422))
+    assert not record.exists()

@@ -3,6 +3,7 @@
 import os
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Optional, List
 
 SOURCE_VOLUMES = [
@@ -88,3 +89,11 @@ def get_assets_volumes(include_fixtures: bool = False) -> List[str]:
         return DESTINATION_VOLUMES + ["/opt/airflow/test/fixtures"]
 
     return DESTINATION_VOLUMES
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    """Atomically publish a complete UTF-8 file on the destination filesystem."""
+    with TemporaryDirectory(dir=path.parent) as staging:
+        staged = Path(staging) / path.name
+        staged.write_text(content, encoding="utf-8")
+        staged.replace(path)

@@ -4,8 +4,10 @@ Use these Dag Params in the local Docker Compose environment:
 
 ```json
 {
-  "source": "/opt/airflow/test/fixtures/pdf_creation/inputs",
-  "destination": "/opt/airflow/test/fixtures/pdf_creation/outputs",
+  "source_volume": "/opt/airflow/test/fixtures",
+  "source_subdirectory": "pdf_creation/inputs",
+  "destination_volume": "/opt/airflow/test/fixtures",
+  "destination_subdirectory": "pdf_creation/outputs",
   "language": "eng",
   "max_resolution": 200
 }

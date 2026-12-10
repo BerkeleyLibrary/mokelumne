@@ -1,4 +1,4 @@
-"""Build the static HTML summary for the ``pdf_creation`` Dag."""
+"""Build the static HTML summary for the ``create_pdfs`` Dag."""
 
 from collections.abc import Iterable
 from typing import NotRequired, TypedDict
@@ -21,7 +21,8 @@ class FinishedOcrJob(TypedDict):
 class JobResult(TypedDict):
     """One normalized row in the PDF creation report."""
 
-    job_id: str
+    document: NotRequired[dict[str, str]]
+    job_id: str | None
     status: str
     output_path: str | None
     date_done: str | None
@@ -33,6 +34,7 @@ def render_results_html(
     destination: str,
     language: str,
     results: Iterable[JobResult | None],
+    batch_issues: Iterable[str] = (),
 ) -> str:
     """Render the run summary page.
 
@@ -45,20 +47,27 @@ def render_results_html(
     :param results: Job results with ``job_id``, ``status``, ``output_path``,
         ``date_done`` and ``error`` keys; ``None`` entries are ignored.
     :type results: Iterable[JobResult | None]
+    :param batch_issues: Missing reports and unsuccessful or unconfirmed batch outcomes.
+    :type batch_issues: Iterable[str]
     :returns: The rendered HTML document.
     :rtype: str
     """
-    results = [job for job in results if job is not None]
-    published = [job for job in results if job["status"] == PUBLISHED]
-    skipped = [job for job in results if job["status"] == PDF_ALREADY_EXISTS]
-    failed = [job for job in results if job["status"] not in {PUBLISHED, PDF_ALREADY_EXISTS}]
+    jobs = [job for job in results if job is not None]
+    published = [job for job in jobs if job["status"] == PUBLISHED]
+    skipped = [job for job in jobs if job["status"] == PDF_ALREADY_EXISTS]
+    unresolved = [job for job in jobs if job["status"] in {"UNKNOWN", "NOT_DISPATCHED"}]
+    failed = [job for job in jobs if job["status"] not in {
+        PUBLISHED, PDF_ALREADY_EXISTS, "UNKNOWN", "NOT_DISPATCHED",
+    }]
     return render(
         "pdf_creation/results.html",
         source=source,
         destination=destination,
         language=language,
-        total=len(results),
+        total=len(jobs),
         published=published,
         skipped=skipped,
         failed=failed,
+        unresolved=unresolved,
+        batch_issues=list(batch_issues),
     )

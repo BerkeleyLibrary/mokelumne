@@ -3,8 +3,11 @@
 import logging
 from datetime import datetime, timedelta, timezone
 
+from pathlib import Path
+
 from airflow.sdk import Param, Variable, dag, get_current_context, task
 
+from mokelumne.util import pdf_batches as batches
 from mokelumne.util.pdf_creation_cleanup_utils import (
     find_cleanup_runs,
     remove_run_directory,
@@ -15,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 
 @dag(
-    dag_id="pdf_creation_cleanup",
+    dag_id="clean_up_create_pdfs",
     schedule=None,
     catchup=False,
     tags=["pdf", "cleanup"],
@@ -42,7 +45,7 @@ logger = logging.getLogger(__name__)
         ),
     },
 )
-def pdf_creation_cleanup():
+def clean_up_create_pdfs():
     """Clean up scratch directories from completed PDF creation runs."""
 
     @task
@@ -76,7 +79,7 @@ def pdf_creation_cleanup():
 
         for run_id in run_ids:
             run_directory = ti.xcom_pull(
-                dag_id="pdf_creation",
+                dag_id=batches.PARENT_DAG,
                 run_id=run_id,
                 task_ids="prepare_run_directory",
                 key="return_value",
@@ -138,6 +141,12 @@ def pdf_creation_cleanup():
             if not validate_cleanup_directory(run_directory, scratch_base, run_id):
                 continue
 
+            ti = context["ti"]
+            if (ti.get_dagrun_state(batches.PARENT_DAG, run_id) not in batches.TERMINAL
+                    or not batches.scratch_idle(Path(run_directory), ti.get_dr_count)):
+                logger.info("Retaining scratch with unresolved work: %s", run_directory)
+                continue
+
             if dry_run:
                 logger.info(
                     "DRY RUN: Would remove scratch directory: %s",
@@ -155,4 +164,4 @@ def pdf_creation_cleanup():
     remove_run_directories(safe_directories)
 
 
-pdf_creation_cleanup()
+clean_up_create_pdfs()

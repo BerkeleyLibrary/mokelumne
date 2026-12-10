@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 from airflow.sdk import DAG
+from airflow.sdk.exceptions import AirflowSensorTimeout
 
 from mokelumne.util.pdf_utils import OcrJobSensor
 
@@ -77,13 +78,13 @@ def test_polling_limits_are_templated() -> None:
         max_total_poll_time="{{ params.max_total_poll_time }}",
         dag=DAG("test_polling", schedule=None, render_template_as_native_obj=True),
     )
-    context = {"params": {"max_poll_interval": 2, "max_total_poll_time": 5}}
+    context = {"params": {"max_poll_interval": 2, "max_total_poll_time": 2}}
 
     sensor.render_template_fields(context)
     sensor.pre_execute(context)
 
     assert sensor.max_wait == timedelta(hours=2)
-    assert sensor.timeout == 432000
+    assert sensor.timeout == timedelta(days=2).total_seconds()
     assert sensor.mode == "reschedule"
     assert sensor.exponential_backoff is True
 
@@ -117,3 +118,11 @@ def test_sensor_polls_until_job_finishes(monkeypatch) -> None:
     assert [request.url for request in sent_requests] == [
         "http://quiabo.test/jobs/job-123", "http://quiabo.test/jobs/job-123",
     ]
+
+def test_poll_deadline_includes_time_queued_before_first_poke(tmp_path) -> None:
+    """Reject a job submitted more than two days ago even on the first sensor execution."""
+    (tmp_path / ".ocr-job.json").write_text('{"submitted": 1, "endpoint": "/jobs/late"}')
+    sensor = OcrJobSensor(task_id="poll", endpoint="/jobs/late", document={},
+                          file_list_path=str(tmp_path / "filelist.txt"))
+    with pytest.raises(AirflowSensorTimeout, match="since submission"):
+        sensor.pre_execute({})

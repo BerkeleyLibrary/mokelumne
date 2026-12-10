@@ -144,9 +144,10 @@ class TestPdfCreationCleanupUtils:
         assert result == ["old_success", "old_failed"]
 
         session.get.assert_called_once_with(
-            f"{base_url}/api/v2/dags/pdf_creation/dagRuns",
+            f"{base_url}/api/v2/dags/create_pdfs/dagRuns",
             params={
                 "limit": 100,
+                "cursor": "",
                 "end_date_lte": cutoff.isoformat(),
                 "end_date_gte": lookback.isoformat(),
             },
@@ -201,6 +202,7 @@ class TestPdfCreationCleanupUtils:
 
         assert session.get.call_args_list[0].kwargs["params"] == {
             "limit": 100,
+            "cursor": "",
             "end_date_lte": cutoff.isoformat(),
             "end_date_gte": lookback.isoformat(),
         }

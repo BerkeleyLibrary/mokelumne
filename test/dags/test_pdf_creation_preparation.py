@@ -13,7 +13,7 @@ from test.conftest import mock_ti
 from test.util.dag_helper import get_dag
 
 
-DAG = get_dag("pdf_creation")
+DAG = get_dag("_create_pdfs__process_batch")
 
 
 def task_function(name: str):
@@ -68,7 +68,7 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
     )
 
     assert submit.execute({"ti": mock_ti(
-        dag_id="pdf_creation", run_id="test_run",
+        dag_id="_create_pdfs__process_batch", run_id="test_run",
         task_id="process_document.submit_ocr_job", map_index=1,
     )}) == "jobs/job-123"
     with pytest.raises(AirflowException, match="unavailable in Quiabo: deu"):
@@ -84,7 +84,7 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
     assert json.loads(request.body) == {
         "filelist": file_list,
         "languages": ["eng", "fra"],
-        "correlation_id": "test/pdf_creation/test_run/process_document.submit_ocr_job/1",
+        "correlation_id": "test/_create_pdfs__process_batch/test_run/process_document.submit_ocr_job/1",
     }
     assert Path(file_list).read_text(encoding="utf-8") == f"{workspace}/00000001.tif\n"
     assert (Path(workspace) / "00000001.tif").is_file()

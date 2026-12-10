@@ -25,6 +25,7 @@ GENERATORS = {
     "AIRFLOW__API_AUTH__JWT_SECRET": generate_hex_secret,
     "AIRFLOW__CORE__FERNET_KEY": generate_fernet_key,
     "OIDC_CLIENT_SECRET": generate_hex_secret,
+    "PDF_BATCH_API_PASSWORD": generate_hex_secret,
 }
 
 

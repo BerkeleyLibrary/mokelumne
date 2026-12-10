@@ -134,6 +134,23 @@ services:
             --password testadmin
         fi
 
+        # The child Dag grants this role permission to create its batch runs.
+        airflow roles create "PDF Batch Dispatcher"
+        if [ -n "$${PDF_BATCH_API_PASSWORD:-}" ]; then
+          if airflow users list --output json | grep -q '"username": *"pdf_batch_dispatcher"'; then
+            airflow users reset-password --username pdf_batch_dispatcher --password "$${PDF_BATCH_API_PASSWORD}"
+          else
+            airflow users create \
+              --username pdf_batch_dispatcher \
+              --firstname PDF --lastname Dispatcher --email pdf-batches@localhost \
+              --role "PDF Batch Dispatcher" --password "$${PDF_BATCH_API_PASSWORD}"
+          fi
+          airflow connections delete pdf_batch_api || true
+          airflow connections add pdf_batch_api \
+            --conn-type http --conn-host "http://airflow-apiserver" --conn-port 8080 \
+            --conn-login pdf_batch_dispatcher --conn-password "$${PDF_BATCH_API_PASSWORD}"
+        fi
+
         # Configure PDF cleanup API access when a password is provided.
         if [ -n "$${PDF_CLEANUP_API_PASSWORD:-}" ]; then
           if ! airflow users list --output json | grep -q '"username": *"pdf_cleanup_service"'; then
