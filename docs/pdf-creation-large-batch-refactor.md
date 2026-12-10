@@ -3,7 +3,7 @@
 Given some of our very large preservation asset directories, a single PDF Creation DAG run can be expected to process thousands of document directories into pdfs.  The current pdf_creation DAG performs some validation, then spreads out all image directories into their own processing task group. This is well over the default, suggested maximum task mapping limit of 1,024.
 
 ## Goal
-Refactor out the preflight tasks from the current PDF Creation DAG to create a new orchestrator/initiator DAG called *create_pdfs* that will 
+Refactor out the preflight tasks from the current PDF Creation DAG to create a new orchestrator/initiator DAG called `create_pdfs` that will 
  - validate the initial DAG runtime params
  - discover documents
  - chunk the discovered documents into managable batches
@@ -11,7 +11,7 @@ Refactor out the preflight tasks from the current PDF Creation DAG to create a n
  - sequentially run a modified pdf creation DAG with a reference to the orchestrator's run ID to process each batch.
  - collect a modified, machine readable summary from all the batch runs
 
-The current pdf_creation DAG should be renamed and refactored to *_create_pdfs__process_batch*. It will now accept a reference ID to the orchestration run, the runtime params, and a path to the batch manifest. It will process the batch and return a machine readable summary.
+The current `pdf_creation` DAG should be renamed and refactored to `_create_pdfs__process_batch`. It will now accept a reference ID to the orchestration run, the runtime params, and a path to the batch manifest. It will process the batch and return a machine readable summary.
 
 
 ## Refactor requirement spec
