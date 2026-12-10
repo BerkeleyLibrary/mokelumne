@@ -1,6 +1,7 @@
 """Utilities and Airflow integrations for PDF creation."""
 
 import hashlib
+import json
 import re
 import shutil
 from collections.abc import Iterable
@@ -21,6 +22,7 @@ from requests import Response
 
 from mokelumne.providers.alma.hooks.alma import AlmaHook
 from mokelumne.util import marc, observability
+from mokelumne.util.pdf_batch_files import OCR_JOB, checked_path, write_text
 
 QUIABO_CONN_ID = "quiabo_default"
 DEFAULT_OCR_LANGUAGES = "eng+spa+fra+ita+deu"
@@ -214,6 +216,9 @@ def prepare_workspace(run_path: Path, document_name: str) -> Path:
     workspace_path = run_path / document_name
 
     if workspace_path.exists():
+        tracked_job = checked_path(workspace_path / OCR_JOB)
+        if tracked_job.exists() and not json.loads(tracked_job.read_text(encoding="utf-8"))["finished"]:
+            raise AirflowException("The document workspace still has an outstanding OCR job.")
         shutil.rmtree(workspace_path)
 
     workspace_path.mkdir(parents=True)
@@ -362,6 +367,7 @@ class SubmitOcrJobOperator(HttpOperator):
         file_list_path: str,
         available_languages: list[str],
         http_conn_id: str = QUIABO_CONN_ID,
+        track_job: bool = False,
         **kwargs: Any,
     ) -> None:
         """Configure submission without performing runtime work.
@@ -370,20 +376,30 @@ class SubmitOcrJobOperator(HttpOperator):
         so that it's available for templating (e.g. via map_index_template).
 
         :param document: Document to process.
+        :type document: dict[str, str]
         :param language: Tesseract language codes separated by plus signs.
+        :type language: str
         :param file_list_path: Path to the prepared Tesseract file list.
+        :type file_list_path: str
         :param available_languages: Language codes available for this Dag run.
+        :type available_languages: list[str]
         :param http_conn_id: Airflow connection for Quiabo.
-        :param kwargs: Additional Airflow operator arguments.
+        :type http_conn_id: str
+        :param track_job: Record the job on shared scratch for retries and cleanup.
+        :type track_job: bool
+        :param **kwargs: Additional Airflow operator arguments.
+        :type **kwargs: Any
         """
         super().__init__(
             method="POST", endpoint="/jobs", http_conn_id=http_conn_id,
+            extra_options={"check_response": False} if track_job else None,
             deferrable=False, **kwargs,
         )
         self.document = document
         self.language = language
         self.file_list_path = file_list_path
         self.available_languages = available_languages
+        self.track_job = track_job
 
     def request_payload(self) -> dict[str, object]:
         """Build the submission body from the rendered inputs.
@@ -399,7 +415,9 @@ class SubmitOcrJobOperator(HttpOperator):
         """Submit the JSON payload using the inherited HTTP machinery.
 
         :param context: Airflow task execution context.
+        :type context: Context
         :returns: Endpoint for polling the submitted job.
+        :rtype: str
         """
         payload = self.request_payload()
         requested = cast(list[str], payload["languages"])
@@ -410,6 +428,14 @@ class SubmitOcrJobOperator(HttpOperator):
             ti=context["ti"],
             instance_name=conf.get("api", "instance_name", fallback="mokelumne"),
         )
+        if self.track_job:
+            marker = checked_path(Path(self.file_list_path).with_name(OCR_JOB))
+            if marker.is_file():
+                endpoint = json.loads(marker.read_text(encoding="utf-8"))["endpoint"]
+                if endpoint is None:
+                    raise AirflowException("A previous OCR submission has an unconfirmed outcome.")
+                return str(endpoint)
+            write_text(marker, json.dumps({"endpoint": None, "finished": False}))
         self.request_kwargs["json"] = payload
         return cast(str, super().execute(context))
 
@@ -417,9 +443,15 @@ class SubmitOcrJobOperator(HttpOperator):
         """Validate Quiabo's submission response and extract its polling endpoint.
 
         :param context: Airflow task execution context.
+        :type context: Context
         :param response: HTTP response from Quiabo.
+        :type response: Any
         :returns: Endpoint for polling the submitted job.
+        :rtype: str
         """
+        if self.track_job and response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY:
+            # Quiabo validates the request before it submits work to Celery.
+            checked_path(Path(self.file_list_path).with_name(OCR_JOB)).unlink(missing_ok=True)
         if response.status_code != HTTPStatus.ACCEPTED:
             raise AirflowException("Quiabo returned an invalid job submission response")
         payload = response.json()
@@ -430,6 +462,12 @@ class SubmitOcrJobOperator(HttpOperator):
             and payload.get("status") == "PENDING"
         ):
             raise AirflowException("Quiabo returned an invalid job submission response")
+        if self.track_job:
+            endpoint = f"/jobs/{payload['job_id']}"
+            write_text(checked_path(Path(self.file_list_path).with_name(OCR_JOB)), json.dumps({
+                "endpoint": endpoint, "finished": False,
+            }))
+            return endpoint
         self.log.info("Job submission accepted: %s", payload)
         return cast(str, payload["job_status"])
 
@@ -438,7 +476,7 @@ class OcrJobSensor(HttpSensor):
     """Poll a Quiabo job until it finishes and return its final payload."""
 
     template_fields = (
-        *HttpSensor.template_fields, "document", "max_poll_interval", "max_total_poll_time",
+        *HttpSensor.template_fields, "document", "max_poll_interval", "max_total_poll_time", "tracked_file_list",
     )
 
     def __init__(
@@ -448,17 +486,26 @@ class OcrJobSensor(HttpSensor):
         document: dict[str, str],
         max_poll_interval: int | str = 1,
         max_total_poll_time: int | str = 3,
+        tracked_file_list: str | None = None,
         http_conn_id: str = QUIABO_CONN_ID,
         **kwargs: Any,
     ) -> None:
         """Configure rescheduled polling with exponential backoff.
 
         :param endpoint: Job status endpoint returned by submission.
+        :type endpoint: str
         :param document: Document associated with the job, used for mapped task labels.
+        :type document: dict[str, str]
         :param max_poll_interval: Maximum interval between polls, in hours.
+        :type max_poll_interval: int | str
         :param max_total_poll_time: Maximum polling duration, in days.
+        :type max_total_poll_time: int | str
+        :param tracked_file_list: File list in the workspace holding the OCR marker.
+        :type tracked_file_list: str | None
         :param http_conn_id: Airflow connection for Quiabo.
-        :param kwargs: Additional Airflow sensor arguments.
+        :type http_conn_id: str
+        :param **kwargs: Additional Airflow sensor arguments.
+        :type **kwargs: Any
         """
         super().__init__(
             endpoint=endpoint, http_conn_id=http_conn_id,
@@ -469,6 +516,7 @@ class OcrJobSensor(HttpSensor):
         self.document = document
         self.max_poll_interval = max_poll_interval
         self.max_total_poll_time = max_total_poll_time
+        self.tracked_file_list = tracked_file_list
 
     def pre_execute(self, context: Context) -> None:
         """Apply rendered polling limits before each execution.
@@ -478,6 +526,14 @@ class OcrJobSensor(HttpSensor):
         self.max_wait = timedelta(hours=int(self.max_poll_interval))
         self.timeout = timedelta(days=int(self.max_total_poll_time)).total_seconds()
         super().pre_execute(context)
+
+    def execute(self, context: Context) -> Any:
+        """Record a terminal response before handing the result to later tasks."""
+        result = super().execute(context)
+        if self.tracked_file_list is not None:
+            marker = checked_path(Path(self.tracked_file_list).with_name(OCR_JOB))
+            write_text(marker, json.dumps({"endpoint": self.endpoint, "finished": True}))
+        return result
 
     @staticmethod
     def check_job_completion(response: Response) -> PokeReturnValue:

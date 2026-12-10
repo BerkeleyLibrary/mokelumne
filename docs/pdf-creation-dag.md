@@ -4,6 +4,14 @@
 
 This document proposes an Airflow implementation to replace the existing Perl-based PDF creation tool. It is intended as a discussion document to help define the overall workflow, dependencies, and areas requiring further investigation before implementation.
 
+## Running the batched workflow
+
+Trigger `create_pdfs` with the source, destination, and processing parameters. Each child processes up to `batch_size` documents, 100 by default. The ceiling is 200 or Airflow's `max_map_length`, whichever is lower. The user-facing report appears on the parent run's **Files** tab.
+
+Set `pdf_creation_scratch_base` to a shared directory mounted at the same path by Airflow workers and Quiabo. The parent uses the `pdf_batch_api` HTTP connection to create and inspect the child runs. In staging and production, provision a dedicated service account in the FAB role `PDF Batch Dispatcher` with `can_read` and `can_create` on `DAG Runs`. The child DAG grants this role DAG-specific read and edit permissions. Local Compose configures the connection and role during initialization.
+
+The OCR polling limit defaults to 48 hours per document. The child run deadline is 72 hours after start, and the parent allows 96 hours from the first dispatch attempt to observe the child's terminal state. See the [batch refactor spec](pdf-creation-large-batch-refactor.md) for staging acceptance and the [cleanup DAG](pdf-creation-cleanup-dag.md) for scratch retention.
+
 ## 1. A breakdown of the steps (name the tasks and summarize what they do).
 
 validate_inputs:

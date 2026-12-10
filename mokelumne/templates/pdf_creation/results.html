@@ -14,18 +14,43 @@
     <dt>OCR language</dt>
     <dd>{{ language or "automatic" }}</dd>
     <dt>Jobs</dt>
-    <dd>{{ total }} total: {{ published|length }} published, {{ skipped|length }} skipped, {{ failed|length }} failed</dd>
+    <dd>{{ total }} total: {{ published|length }} published, {{ skipped|length }} skipped, {{ failed|length }} failed{% if unresolved %}, {{ unresolved|length }} unresolved{% endif %}</dd>
   </dl>
+
+  {% if batch_issues %}
+  <h2>Batch issues</h2>
+  <ul>
+    {% for issue in batch_issues %}
+    <li>{{ issue.run_id }} — {{ issue.state }}{% if issue.message %} ({{ issue.message }}){% endif %}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+
+  {% if unresolved %}
+  <h2>Unresolved documents ({{ unresolved|length }})</h2>
+  <table>
+    <thead><tr><th>Document</th><th>Status</th></tr></thead>
+    <tbody>
+      {% for job in unresolved %}
+      <tr>
+        <td>{{ job.document.source }}</td>
+        <td>{{ "Not dispatched" if job.status == "NOT_DISPATCHED" else "Outcome unknown" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
 
   {% if failed %}
   <h2>Failed ({{ failed|length }})</h2>
   <table>
     <thead>
-      <tr><th>Job</th><th>Status</th><th>Completed At</th><th>Output</th><th>Error</th></tr>
+      <tr><th>Document</th><th>Job</th><th>Status</th><th>Completed At</th><th>Output</th><th>Error</th></tr>
     </thead>
     <tbody>
       {% for job in failed %}
       <tr>
+        <td>{{ job.document.source if job.document is defined else "" }}</td>
         <td>{{ job.job_id }}</td>
         <td>{{ job.status }}</td>
         <td>{{ job.date_done }}</td>

@@ -2,7 +2,7 @@
 
 ## Overview
 
-The `pdf_creation_cleanup` Dag removes temporary working directories left behind by completed runs of the `pdf_creation` Dag.
+The `clean_up_create_pdfs` Dag removes temporary working directories left behind by completed runs of the `create_pdfs` Dag.
 
 PDF creation can require substantial temporary disk space for image preparation and OCR processing. These working directories may remain after a Dag run finishes, so periodic cleanup helps prevent unnecessary disk usage.
 
@@ -13,11 +13,11 @@ The Dag is triggered manually (`schedule=None`) and runs in dry-run mode by defa
 To reduce the risk of accidental data loss, the Dag validates directory paths before removing anything.
 
 ## Dag Parameters
-The `pdf_creation_cleanup` Dag accepts three parameters when triggered manually:
+The `clean_up_create_pdfs` Dag accepts three parameters when triggered manually:
 
 | Parameter | Default | Description |
 | --------- | ------- | ----------- |
-| `cleanup_window` | 30 | Number of days a `pdf_creation` Dag run must be older than to qualify for cleanup. |
+| `cleanup_window` | 30 | Number of days a `create_pdfs` Dag run must be older than to qualify for cleanup. |
 | `max_days` | 90 | Maximum number of days to look back when searching for completed PDF creation runs. Must be greater than `cleanup_window`. |
 | `dry_run` | True | When enabled, identifies and validates eligible directories without deleting them. Set to `False` to perform the cleanup. |
 
@@ -29,11 +29,11 @@ For safety, `dry_run` defaults to `True`. Operators should review the eligible d
 
 ## Configuration
 
-The `pdf_creation_cleanup` Dag requires an Airflow Variable and an Airflow Connection.
+The `clean_up_create_pdfs` Dag requires an Airflow Variable and an Airflow Connection.
 
 ### Airflow Variable
 
-- **`pdf_creation_scratch_base`** — The base directory containing temporary working directories created by the `pdf_creation` Dag. The cleanup process uses this location and the eligible Dag run IDs to identify directories for removal.
+- **`pdf_creation_scratch_base`** — The base directory containing temporary working directories created by the `create_pdfs` Dag. The cleanup process uses this location and the eligible Dag run IDs to identify directories for removal.
 
 This Variable must point to the same scratch directory used by the PDF Creation workflow.
 
@@ -62,35 +62,27 @@ Staging and production environments must provide an equivalent Connection and se
 Use credentials from the `airflow_api` Connection to request an authentication token from `/auth/token`.
 
 ### Retrieve and Filter Dag Runs
-Query `/api/v2/dags/pdf_creation/dagRuns` using `end_date_gte` and `end_date_lte` to restrict results to the configured cleanup window. Follow pagination and select successful or failed runs within that window.
+Query `/api/v2/dags/create_pdfs/dagRuns` using `end_date_gte` and `end_date_lte` to restrict results to the configured cleanup window. Follow pagination and select successful or failed runs within that window.
 
 ### Locate Scratch Directories
-Retrieve the scratch directory recorded in XCom for each eligible run, then validate that it belongs within the configured scratch base.
+Use the parent run ID to locate its directory immediately below the configured scratch base. The `batches/` subdirectory contains the manifests and dispatch records.
 
 ## Workflow
 
-The `pdf_creation_cleanup` Dag consists of five tasks executed sequentially:
-
-1. **`calculate_cutoff`** — Calculates the cutoff and lookback dates using `cleanup_window` and `max_days`. Validates that `max_days` is greater than `cleanup_window`.
-
-2. **`find_eligible_runs`** — Queries the Airflow REST API for `pdf_creation` Dag runs completed within the configured date range and identifies successful or failed runs eligible for cleanup.
-
-3. **`find_run_directories`** — Retrieves the recorded scratch directory for each eligible `pdf_creation` run from the `prepare_run_directory` task's XCom. Runs without a recorded directory are skipped.
-
-4. **`validate_run_directories`** — Validates the candidate directory paths to ensure they are within the configured scratch directory and are safe to remove.
-
-5. **`remove_run_directories`** — Revalidates each directory immediately before deletion. If `dry_run` is `True`, reports the eligible directories without deleting them. Otherwise, removes the validated directories.
-
+1. `calculate_cutoff` validates the retention parameters and calculates the completion date range.
+2. `find_eligible_runs` lists terminal `create_pdfs` runs that completed within that date range.
+3. `remove_run_directories` validates the parent directory, rechecks the parent and dispatched child states, and checks for outstanding Quiabo jobs. It logs eligible directories in dry-run mode and deletes them when dry run is disabled.
 
 ## Safety Measures
 
-Because the `pdf_creation_cleanup` Dag deletes directories from the filesystem, several safeguards are implemented to prevent accidental data loss:
+Because the `clean_up_create_pdfs` Dag deletes directories from the filesystem, several safeguards are implemented to prevent accidental data loss:
 
 - **Dry-run by default:** The `dry_run` parameter defaults to `True`, allowing operators to identify eligible directories without deleting anything.
-- **Retention and lookback limits:** Only successful or failed `pdf_creation` Dag runs completed within the configured cleanup window are eligible. Running or otherwise incomplete runs are excluded. Configurations where `max_days` is less than or equal to `cleanup_window` are rejected.
+- **Retention and lookback limits:** Only successful or failed `create_pdfs` Dag runs completed within the configured cleanup window are eligible. Running or otherwise incomplete runs are excluded. Configurations where `max_days` is less than or equal to `cleanup_window` are rejected.
 - **Restricted deletion paths:** Candidate directories must be direct children of the configured `pdf_creation_scratch_base` directory, with directory names matching their Dag run IDs.
 - **Path validation:** Directory paths are validated before deletion to prevent removing unexpected or unsafe locations.
 - **Revalidation before removal:** Each directory is checked again immediately before deletion, reducing the risk of removing an unintended directory if its path or state has changed.
+- **Outstanding OCR:** Scratch is retained when a tracked OCR job is still active or its terminal state cannot be confirmed. An Airflow batch timeout can leave Quiabo work running.
 - **Missing directories:** Directories that no longer exist are skipped rather than treated as errors.
 
 
@@ -98,15 +90,15 @@ Because the `pdf_creation_cleanup` Dag deletes directories from the filesystem, 
 
 ### Running the Dag
 
-The `pdf_creation_cleanup` Dag is configured with `schedule=None` and must be triggered manually through the Airflow UI.
+The `clean_up_create_pdfs` Dag is configured with `schedule=None` and must be triggered manually through the Airflow UI.
 
-1. Open the Airflow UI and navigate to the `pdf_creation_cleanup` Dag.
+1. Open the Airflow UI and navigate to the `clean_up_create_pdfs` Dag.
 2. Select **Trigger** to start a new Dag run.
 3. Configure the parameters:
    - `cleanup_window`: Minimum age of completed runs eligible for cleanup (default: `30`).
    - `max_days`: Maximum age of completed runs to consider (default: `90`). Must exceed `cleanup_window`.
    - `dry_run`: Set to `True` to preview eligible directories without deleting them.
-4. Trigger the Dag and review the task logs, particularly `find_eligible_runs`, `validate_run_directories`, and `remove_run_directories`.
+4. Trigger the Dag and review the task logs, particularly `find_eligible_runs` and `remove_run_directories`.
 5. Once the eligible directories have been reviewed, trigger the Dag again with `dry_run=False` to perform the cleanup.
 
 **Important:** Deletion is permanent. Always verify the selected directories with `dry_run=True` first. After verification, switch to `False` to permanently delete the directories listed.

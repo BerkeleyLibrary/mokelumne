@@ -9,11 +9,12 @@ import pyvips
 from airflow.sdk.exceptions import AirflowException, AirflowSkipException
 
 from mokelumne.util.pdf_utils import SubmitOcrJobOperator
+from mokelumne.util.pdf_batch_files import BATCH_DAG_ID, OCR_JOB
 from test.conftest import mock_ti
 from test.util.dag_helper import get_dag
 
 
-DAG = get_dag("pdf_creation")
+DAG = get_dag(BATCH_DAG_ID)
 
 
 def task_function(name: str):
@@ -61,16 +62,22 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
         language=task_function("determine_language")(document, "eng+fra"),
         file_list_path=file_list,
         available_languages=available,
+        track_job=True,
     )
     rejected = SubmitOcrJobOperator(
         task_id="reject", document=other_document, language="eng+deu",
         file_list_path=file_list, available_languages=available,
     )
 
-    assert submit.execute({"ti": mock_ti(
-        dag_id="pdf_creation", run_id="test_run",
+    context = {"ti": mock_ti(
+        dag_id=BATCH_DAG_ID, run_id="test_run",
         task_id="process_document.submit_ocr_job", map_index=1,
-    )}) == "jobs/job-123"
+    )}
+    assert submit.execute(context) == "/jobs/job-123"
+    assert submit.execute(context) == "/jobs/job-123"
+    assert json.loads((Path(workspace) / OCR_JOB).read_text(encoding="utf-8")) == {
+        "endpoint": "/jobs/job-123", "finished": False,
+    }
     with pytest.raises(AirflowException, match="unavailable in Quiabo: deu"):
         rejected.execute({})
 
@@ -84,7 +91,7 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
     assert json.loads(request.body) == {
         "filelist": file_list,
         "languages": ["eng", "fra"],
-        "correlation_id": "test/pdf_creation/test_run/process_document.submit_ocr_job/1",
+        "correlation_id": f"test/{BATCH_DAG_ID}/test_run/process_document.submit_ocr_job/1",
     }
     assert Path(file_list).read_text(encoding="utf-8") == f"{workspace}/00000001.tif\n"
     assert (Path(workspace) / "00000001.tif").is_file()

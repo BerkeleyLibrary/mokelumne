@@ -2,11 +2,18 @@
 
 import logging
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from airflow.sdk import Param, Variable, dag, get_current_context, task
 
+from mokelumne.util.pdf_batch_files import PARENT_DAG_ID, TERMINAL_STATES, parent_directory
 from mokelumne.util.pdf_creation_cleanup_utils import (
+    batch_runs_finished,
+    dag_runs_url,
     find_cleanup_runs,
+    get_api_session,
+    get_run_state,
+    ocr_jobs_finished,
     remove_run_directory,
     validate_cleanup_directory,
 )
@@ -15,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 @dag(
-    dag_id="pdf_creation_cleanup",
+    dag_id="clean_up_create_pdfs",
     schedule=None,
     catchup=False,
     tags=["pdf", "cleanup"],
@@ -42,7 +49,7 @@ logger = logging.getLogger(__name__)
         ),
     },
 )
-def pdf_creation_cleanup():
+def clean_up_create_pdfs():
     """Clean up scratch directories from completed PDF creation runs."""
 
     @task
@@ -69,90 +76,32 @@ def pdf_creation_cleanup():
         )
 
     @task
-    def find_run_directories(run_ids: list[str]) -> list[dict[str, str]]:
-        """Retrieve scratch directories for eligible PDF creation runs."""
-        ti = get_current_context()["ti"]
-        run_directories = []
-
-        for run_id in run_ids:
-            run_directory = ti.xcom_pull(
-                dag_id="pdf_creation",
-                run_id=run_id,
-                task_ids="prepare_run_directory",
-                key="return_value",
-                include_prior_dates=False,
-            )
-
-            if not run_directory:
-                logger.warning(
-                    "No recorded scratch directory found for PDF creation run %s",
-                    run_id,
-                )
-                continue
-
-            if not isinstance(run_directory, str):
-                raise ValueError(
-                    f"Unexpected scratch directory XCom value for run {run_id}"
-                )
-
-            run_directories.append({
-                "run_id": run_id,
-                "run_directory": run_directory,
-            })
-
-        return run_directories
-
-    @task
-    def validate_run_directories(
-        run_directories: list[dict[str, str]],
-    ) -> list[dict[str, str]]:
-        """Verify that recorded scratch directories are safe to remove."""
+    def remove_run_directories(run_ids: list[str]) -> None:
+        """Remove eligible parent directories after rechecking active work."""
+        if not run_ids:
+            return
+        dry_run = get_current_context()["params"]["dry_run"]
         scratch_base = Variable.get("pdf_creation_scratch_base")
-        safe_directories = []
+        base_url, session = get_api_session()
+        with session:
+            for run_id in run_ids:
+                parent = parent_directory(Path(scratch_base), run_id)
+                if not validate_cleanup_directory(str(parent), scratch_base, run_id):
+                    continue
+                if (
+                    get_run_state(session, dag_runs_url(base_url, PARENT_DAG_ID), run_id) not in TERMINAL_STATES
+                    or not batch_runs_finished(parent, base_url, session)
+                    or not ocr_jobs_finished(parent)
+                ):
+                    logger.info("Retaining PDF scratch with active or unresolved work: %s", parent)
+                    continue
+                if dry_run:
+                    logger.info("DRY RUN: Would remove scratch directory: %s", parent)
+                else:
+                    remove_run_directory(str(parent))
+                    logger.info("Removed scratch directory: %s", parent)
 
-        for run in run_directories:
-            run_directory = run["run_directory"]
-            run_id = run["run_id"]
-
-            if not validate_cleanup_directory(run_directory, scratch_base, run_id):
-                continue
-
-            safe_directories.append(run)
-
-        return safe_directories
-
-    @task
-    def remove_run_directories(
-        run_directories: list[dict[str, str]],
-    ) -> None:
-        """Remove validated scratch directories unless running in dry-run mode."""
-        context = get_current_context()
-        dry_run = context["params"]["dry_run"]
-        logger.info("DRY RUN ENABLED: %s", dry_run)
-        scratch_base = Variable.get("pdf_creation_scratch_base")
-
-        for run in run_directories:
-            run_directory = run["run_directory"]
-            run_id = run["run_id"]
-
-            if not validate_cleanup_directory(run_directory, scratch_base, run_id):
-                continue
-
-            if dry_run:
-                logger.info(
-                    "DRY RUN: Would remove scratch directory: %s",
-                    run_directory,
-                )
-                continue
-
-            remove_run_directory(run_directory)
-            logger.info("Removed scratch directory: %s", run_directory)
-
-    dates = calculate_cutoff()
-    eligible_runs = find_eligible_runs(dates)
-    run_directories = find_run_directories(eligible_runs)
-    safe_directories = validate_run_directories(run_directories)
-    remove_run_directories(safe_directories)
+    remove_run_directories(find_eligible_runs(calculate_cutoff()))
 
 
-pdf_creation_cleanup()
+clean_up_create_pdfs()

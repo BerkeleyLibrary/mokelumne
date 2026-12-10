@@ -8,15 +8,17 @@ from unittest.mock import Mock
 import pytest
 from airflow.sdk.exceptions import AirflowFailException, AirflowSkipException
 
+from mokelumne.util.pdf_batch_files import BATCH_DAG_ID, PARENT_DAG_ID, RESULTS
 from test.util.dag_helper import get_dag
 
 
-DAG = get_dag("pdf_creation")
+DAG = get_dag(BATCH_DAG_ID)
+PARENT = get_dag(PARENT_DAG_ID)
 check_ocr_job_status = DAG.get_task("process_document.check_job_status").python_callable
 validate_pdf = DAG.get_task("process_document.validate_pdf").python_callable
 publish_pdf = DAG.get_task("process_document.publish_pdf").python_callable
 check_for_errors = DAG.get_task("check_for_errors").python_callable
-cleanup_run = DAG.get_task("cleanup_run").python_callable
+cleanup_run = PARENT.get_task("cleanup_run").python_callable
 
 
 class TestPDFCreationDag:
@@ -26,13 +28,21 @@ class TestPDFCreationDag:
         """Verify the PDF creation DAG has the expected tags."""
         assert set(DAG.tags) == {"dlp", "pdf", "creation"}
 
-    def test_validate_inputs_task_exists(self):
-        """Ensure validate_inputs task exists."""
-        assert DAG.get_task("validate_inputs")
+    def test_parent_and_child_limits(self):
+        """Keep one active parent and child with bounded batching parameters."""
+        assert PARENT.max_active_runs == DAG.max_active_runs == 1
+        batch_size = PARENT.params.get_param("batch_size")
+        assert batch_size.value == 100
+        assert batch_size.schema["minimum"] == 1
+        assert batch_size.schema["maximum"] <= 200
+        assert PARENT.params.get_param("max_total_poll_time").schema["maximum"] == 2
+        assert DAG.dagrun_timeout.total_seconds() > 48 * 3600
 
-    def test_discover_documents_task_exists(self):
-        """Ensure discover_documents task exists."""
-        assert DAG.get_task("discover_documents")
+    def test_parent_uses_one_dispatch_task_and_reports_partial_results(self):
+        """Wait through one task and generate a report even if dispatch failed."""
+        assert "dispatch_batches" in PARENT.get_task("generate_summary").upstream_task_ids
+        assert PARENT.get_task("generate_summary").trigger_rule == "all_done"
+        assert "generate_summary" in PARENT.get_task("check_for_errors").upstream_task_ids
 
     def test_expected_params_exist(self):
         """Ensure expected DAG parameters exist."""
@@ -65,7 +75,7 @@ class TestPDFCreationDag:
 
     def test_final_destination_uses_volume_and_subdirectory(self):
         """Use the assembled destination for checks, publication, and reporting."""
-        destination = DAG.get_task("validate_inputs").op_kwargs["destination"]
+        destination = DAG.get_task("fetch_ocr_languages").op_kwargs["destination"]
         assert destination.operator.op_kwargs == {
             "volume": "{{ params.destination_volume }}",
             "subdirectory": "{{ params.destination_subdirectory }}",
@@ -73,7 +83,6 @@ class TestPDFCreationDag:
         for task_id in (
             "process_document.check_if_processed",
             "process_document.publish_pdf",
-            "generate_summary",
         ):
             assert DAG.get_task(task_id).op_kwargs["destination"] == destination
 
@@ -92,26 +101,15 @@ class TestPDFCreationDag:
         """Map the document-processing group over discovery results."""
         group = DAG.task_group.children["process_document"]
         assert {task.task_id for task in group.iter_mapped_dependencies()} == {
-            "discover_documents",
+            "load_manifest",
         }
-        assert "prepare_run_directory" in DAG.get_task("discover_documents").upstream_task_ids
-        assert "validate_inputs" in DAG.get_task("prepare_run_directory").upstream_task_ids
+        assert "prepare_run_directory" in DAG.get_task("load_manifest").upstream_task_ids
 
     def test_document_status_waits_for_publication_even_after_failure(self):
         """Collect each document's status after its processing tasks finish."""
         status = DAG.get_task("process_document.return_document_status")
         assert status.trigger_rule == "all_done"
         assert "process_document.publish_pdf" in status.upstream_task_ids
-
-    def test_prepare_run_directory(self, monkeypatch, tmp_path):
-        """Create and return the scratch directory for the supplied run ID."""
-        task = DAG.get_task("prepare_run_directory").python_callable
-        monkeypatch.setenv("AIRFLOW_VAR_PDF_CREATION_SCRATCH_BASE", str(tmp_path))
-
-        result = task(run_id="test_run")
-
-        assert result == str(tmp_path / "test_run")
-        assert (tmp_path / "test_run").is_dir()
 
     def test_cleanup_run_removes_validated_run_directory(
         self, monkeypatch, tmp_path
@@ -123,19 +121,17 @@ class TestPDFCreationDag:
         run_directory.mkdir()
         (run_directory / "page.tif").write_text("test data")
 
-        variable = Mock()
-        variable.get.return_value = str(scratch_base)
-        monkeypatch.setitem(cleanup_run.__globals__, "Variable", variable)
+        monkeypatch.setenv("AIRFLOW_VAR_PDF_CREATION_SCRATCH_BASE", str(scratch_base))
+        monkeypatch.setitem(cleanup_run.__globals__, "get_current_context", lambda: {"run_id": "run-1"})
 
-        cleanup_run(str(run_directory), "run-1")
+        cleanup_run(str(run_directory))
 
-        variable.get.assert_called_once_with("pdf_creation_scratch_base")
         assert not run_directory.exists()
 
     @pytest.mark.parametrize("cleanup_after_successful_run", [True, False])
     def test_cleanup_run_condition(self, cleanup_after_successful_run):
         """Allow cleanup when enabled and skip it when disabled."""
-        cleanup_task = DAG.get_task("cleanup_run")
+        cleanup_task = PARENT.get_task("cleanup_run")
         pre_execute_hook = cleanup_task._pre_execute_hook
         assert pre_execute_hook is not None
         context = {"params": {"cleanup_after_successful_run": cleanup_after_successful_run}}
@@ -154,15 +150,14 @@ class TestPDFCreationDag:
         scratch_base.mkdir()
         run_directory = scratch_base / "run-1"
 
-        variable = Mock()
-        variable.get.return_value = str(scratch_base)
-        monkeypatch.setitem(cleanup_run.__globals__, "Variable", variable)
+        monkeypatch.setenv("AIRFLOW_VAR_PDF_CREATION_SCRATCH_BASE", str(scratch_base))
+        monkeypatch.setitem(cleanup_run.__globals__, "get_current_context", lambda: {"run_id": "run-1"})
         remove_directory = Mock()
         monkeypatch.setitem(
             cleanup_run.__globals__, "remove_run_directory", remove_directory
         )
 
-        cleanup_run(str(run_directory), "run-1")
+        cleanup_run(str(run_directory))
 
         remove_directory.assert_not_called()
 
@@ -175,23 +170,22 @@ class TestPDFCreationDag:
         outside_directory = tmp_path / "run-1"
         outside_directory.mkdir()
 
-        variable = Mock()
-        variable.get.return_value = str(scratch_base)
-        monkeypatch.setitem(cleanup_run.__globals__, "Variable", variable)
+        monkeypatch.setenv("AIRFLOW_VAR_PDF_CREATION_SCRATCH_BASE", str(scratch_base))
+        monkeypatch.setitem(cleanup_run.__globals__, "get_current_context", lambda: {"run_id": "run-1"})
         remove_directory = Mock()
         monkeypatch.setitem(
             cleanup_run.__globals__, "remove_run_directory", remove_directory
         )
 
         with pytest.raises(ValueError, match="Unexpected scratch directory"):
-            cleanup_run(str(outside_directory), "run-1")
+            cleanup_run(str(outside_directory))
 
         remove_directory.assert_not_called()
         assert outside_directory.is_dir()
 
     def test_cleanup_run_follows_success_check(self):
         """Run cleanup only after the final error check succeeds."""
-        cleanup_task = DAG.get_task("cleanup_run")
+        cleanup_task = PARENT.get_task("cleanup_run")
 
         assert cleanup_task.upstream_task_ids == {
             "check_for_errors",
@@ -338,36 +332,18 @@ class TestPDFCreationDag:
     def test_summary_follows_document_statuses(self):
         """Render collected document statuses before the final error check."""
         assert "process_document.return_document_status" in (
-            DAG.get_task("generate_summary").upstream_task_ids
+            DAG.get_task("write_batch_results").upstream_task_ids
         )
-        assert "generate_summary" in DAG.get_task("check_for_errors").upstream_task_ids
+        assert "write_batch_results" in DAG.get_task("check_for_errors").upstream_task_ids
 
-    def test_generate_summary_writes_index_html(self, monkeypatch, tmp_path):
-        """Render published and failed document statuses to the run's index page."""
-        generate_summary = DAG.get_task("generate_summary").python_callable
-        monkeypatch.setitem(
-            generate_summary.__globals__, "static_files_run_dir",
-            lambda dag_id, run_id: tmp_path,
-        )
-        document_results = [
-            {
-                "document": {"source": "/src/b", "output": "b.pdf"},
-                "job_id": None, "status": "PROCESSING_FAILED", "output_path": None,
-                "date_done": None, "error": "boom",
-            },
-            {
-                "document": {"source": "/src/a", "output": "a.pdf"},
-                "job_id": "job-1", "status": "PUBLISHED", "output_path": "/dest/a.pdf",
-                "date_done": "2026-11-04T00:00:00+00:00", "error": None,
-            },
-        ]
+    def test_child_writes_singleton_mapped_result(self, tmp_path):
+        """Write singleton mapping results using the same JSON format as larger batches."""
+        write_batch_results = DAG.get_task("write_batch_results").python_callable
+        result = {"document": {"source": "/src/b", "output": "b.pdf"}, "status": "PUBLISHED"}
 
-        output_dir = generate_summary(document_results, "/src", "/dest", "eng", "pdf_creation", "run-1")
+        write_batch_results(result, str(tmp_path))
 
-        html = (tmp_path / "index.html").read_text(encoding="utf-8")
-        assert output_dir == str(tmp_path)
-        assert "2 total: 1 published, 0 skipped, 1 failed" in html
-        assert "boom" in html
+        assert json.loads((tmp_path / RESULTS).read_text(encoding="utf-8")) == [result]
 
 
 def test_map_index_uses_document_directory_name() -> None:

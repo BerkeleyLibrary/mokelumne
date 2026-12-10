@@ -69,6 +69,7 @@ x-airflow-common: &airflow-common
     AIRFLOW_CONN_AWS_S3_CITY_ARTS: ${AIRFLOW_CONN_AWS_S3_CITY_ARTS:-}
     AIRFLOW_CONN_AWS_S3_TEST: ${AIRFLOW_CONN_AWS_S3_TEST:-}
     AIRFLOW_CONN_QUIABO_DEFAULT: ${AIRFLOW_CONN_QUIABO_DEFAULT:-http://host.docker.internal:8000}
+    AIRFLOW_CONN_PDF_BATCH_API: ${AIRFLOW_CONN_PDF_BATCH_API:-http://pdf_batch_dispatcher:pdf_batch_dispatcher@airflow-apiserver:8080}
     AIRFLOW_VAR_EXPOSE_PDF_CREATION_E2E_FIXTURES: 'true'
     ALMA_HOST: ${ALMA_HOST:-https://berkeley.alma.exlibrisgroup.com/view/sru/01UCS_BER}
     CI: ${CI:-}
@@ -132,6 +133,20 @@ services:
             --email testadmin@localhost \
             --role Admin \
             --password testadmin
+        fi
+
+        if ! airflow roles list --output json | grep -q '"PDF Batch Dispatcher"'; then
+          airflow roles create 'PDF Batch Dispatcher'
+        fi
+        airflow roles add-perms 'PDF Batch Dispatcher' -a can_read can_create -r 'DAG Runs'
+        if ! airflow users list --output json | grep -q '"username": *"pdf_batch_dispatcher"'; then
+          airflow users create \
+            --username pdf_batch_dispatcher \
+            --firstname PDF \
+            --lastname Dispatcher \
+            --email pdf-batch@localhost \
+            --role 'PDF Batch Dispatcher' \
+            --password pdf_batch_dispatcher
         fi
 
         # Configure PDF cleanup API access when a password is provided.
