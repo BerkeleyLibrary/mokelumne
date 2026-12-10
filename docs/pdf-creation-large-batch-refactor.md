@@ -10,29 +10,43 @@ Support the creation of very large batches of PDFs from a single DAG run.
 
 ## Justification
 
-Digitization workflows require that we support running the PDF creation tasks over very many document directories, often numbers into the thousands. (~10,000 is a good limit.) The current `pdf_creation` DAG runs into at least two problems with this:
+Digitization workflows require that we support running the PDF creation tasks over very many document directories, often numbering into the thousands. (~10,000 is a good limit.) The current `pdf_creation` DAG runs into at least two problems with this:
 
-1. First, because it expands over each document, large batches immediately exceed Airflow's default `max_map_length=1024`.
-2. Second, even with the limit raised, the generated tens of thousands of Task Instances overwhelm the scheduler, freeze the UI, and require manual intervention to fix.
+1. Because it expands over each document, large batches immediately exceed Airflow's default `max_map_length=1024`.
+2. Even with the limit raised, the generated tens of thousands of Task Instances overwhelm the scheduler, freeze the UI, and require manual intervention to fix.
 
 Other issues may arise when mapping over tens of thousands of documents, however these are two we've encountered in the well-resourced staging environment.
 
 ## Implementation
 
-- Create a new `create_pdfs` DAG to orchestrate the processing of manageable batches of documents:
-  - Support all existing `pdf_creation` params (to be tunneled to the child DAG).
-  - Additionally, support setting the `batch_size` (default: 100).
-  - Handle document discovery. Pass batches to child runs via the `manifest_file` param described below.
-  - Execute child DAGs sequentially: ensure each batch finishes before moving onto the next one.
-  - Collate the results of child DAG runs into a single easy-to-read summary for the user.
-- Rename the existing `pdf_creation` DAG to `_create_pdfs__process_batch` and refactor it to support being called by `create_pdfs`.
-  - Replace document discovery with a new `manifest_file` parameter containing the absolute path to a text file containing the documents for this run to process (newline-separated: one document directory per line).
-  - Refactor the summary to a machine-readable (JSON) format to facilitate collation by the parent DAG.
-  - Ensure that child runs can easily be associated with the parent run that triggered them.
-  - If possible, prevent this from being run manually. It should only be triggered by the `create_pdfs` DAG.
-- Rename the existing `pdf_creation_cleanup` DAG to `clean_up_create_pdfs` and refactor to support the above changes.
+### Batching and manifests
 
-## Guidelines
+- Create `create_pdfs` as the user-facing DAG. Validate the source and destination, discover documents once, and partition them in discovery order. Keep the existing PDF creation parameters and pass the processing parameters to the child.
+- Add an integer `batch_size` parameter with a default of 100 and a minimum of 1. Enforce a ceiling at or below Airflow's effective `max_map_length`.
+- Rename `pdf_creation` to `_create_pdfs__process_batch`. Set `max_active_runs=1` on both DAGs so later parent requests queue and at most one child batch runs at a time across all parents.
+- Give each child a run directory under the parent run's `batches/` directory on shared scratch storage. Before triggering the child, write its manifest there with one document directory per line. Preserve each manifest's contents and order across dispatch retries.
+- Pass the absolute `manifest_file` path to the child. The child derives its expected batch run directory from the configured scratch root and run identifiers. Require the manifest to resolve inside that directory and each entry to resolve to an immediate subdirectory of the validated source. Restrict direct child triggers through Airflow permissions where practical.
+- Pass file paths and run identifiers between DAGs. Keep per-document mapped XCom data scoped to one child batch.
 
-- Minimize the size and quantity of data pushed via XCom. (E.g. this is the motivation behind the `manifest_file` param rather than passing a list.)
-- Ensure `_create_pdfs__process_batch` run directory is a subdirectory of the parent run directory's `./batches`.
+### Child execution and reports
+
+- Derive each child run ID from the parent run ID and batch number. On dispatch retry, look up that ID. Wait for an existing queued or running child, use the result of an existing terminal child, or create the child with the same ID if it is absent.
+- Dispatch one batch at a time. Use a deferrable wait keyed to the child run ID and start the next batch after a confirmed terminal outcome, including failure or timeout. Keep the parent task graph bounded even when a small `batch_size` produces many batches.
+- Set `max_total_poll_time` to default to 48 hours and accept at most 48 hours per document, including time queued in Quiabo. Give the child a separate `dagrun_timeout` with time for image preparation, OCR polling, and publication. Give the parent's wait a deadline that also covers time the child spends queued. If that deadline expires without a confirmed terminal state, stop dispatching and publish a partial report.
+- Write each child's JSON report to shared scratch storage. Publish a single user-facing report for the parent with published, skipped, and failed documents. Identify batches with missing results, documents whose outcome is unknown, and work that was never dispatched. Mark the parent run failed after publishing the report if any document or batch failed or work remains unresolved.
+
+### Cleanup
+
+- Apply `cleanup_after_successful_run` in the parent after successful processing and report publication. Keep manifests and child reports through aggregation.
+- Rename `pdf_creation_cleanup` to `clean_up_create_pdfs`. Apply retention and dry-run behavior to parent run directories. Only remove scratch after the parent and its children are terminal and outstanding Quiabo jobs have finished.
+
+## Verification
+
+### Development checks
+
+- Use small fixtures to verify that a dispatch retry reuses the existing child, a failed or timed-out batch allows later batches to run, and an unconfirmed child outcome yields a partial report. Verify that cleanup preserves scratch used by active children or outstanding OCR jobs.
+
+### Staging acceptance
+
+- Run the 10,000-document workload only in staging and only with explicit developer authorization for that run. Confirm that only one child batch is active at a time and check scheduler heartbeat, UI responsiveness, and batch completion times.
+- Use representative 100-document batches in staging, including long documents, to evaluate the initial timeout limits.
