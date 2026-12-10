@@ -2,6 +2,8 @@
 ## Justification
 Given some of our very large preservation asset directories, a single PDF Creation DAG run can be expected to process thousands of document directories into pdfs.  The current pdf_creation DAG performs some validation, then spreads out all image directories into their own processing task group. This is well over the default, suggested maximum task mapping limit of 1,024.
 
+[linked Jira ticket](https://ucblib.atlassian.net/browse/AP-948)
+
 ## Goal
 Refactor out the preflight tasks from the current PDF Creation DAG to create a new orchestrator/initiator DAG called `create_pdfs` that will 
  - validate the initial DAG runtime params
