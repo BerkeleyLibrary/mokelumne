@@ -69,23 +69,35 @@ class TestOcrJobSensor:
 
 
 def test_polling_limits_are_templated() -> None:
-    """Apply per-run polling limits after rendering the sensor's inputs."""
+    """Calculate the polling timeout from the rendered scaling factor."""
     sensor = OcrJobSensor(
-        task_id="poll", endpoint="jobs/job-123",
+        task_id="poll",
+        job={
+            "job_id": "job-123",
+            "job_status": "jobs/job-123",
+            "status": "PENDING",
+            "estimated_completion_at": "2026-12-03T23:15:00+00:00",
+            "estimated_processing_seconds": 120.0,
+        },
         document={"source": "/src/document", "output": "document.pdf"},
-        max_poll_interval="{{ params.max_poll_interval }}",
-        max_total_poll_time="{{ params.max_total_poll_time }}",
+        timeout_scaling_factor="{{ params.timeout_scaling_factor }}",
         dag=DAG("test_polling", schedule=None, render_template_as_native_obj=True),
     )
-    context = {"params": {"max_poll_interval": 2, "max_total_poll_time": 5}}
+    context = {"params": {"timeout_scaling_factor": 2.5}}
 
     sensor.render_template_fields(context)
     sensor.pre_execute(context)
 
-    assert sensor.max_wait == timedelta(hours=2)
-    assert sensor.timeout == 432000
+    assert sensor.max_wait == timedelta(hours=1)
+    assert sensor.timeout == 300.0
     assert sensor.mode == "reschedule"
     assert sensor.exponential_backoff is True
+    assert sensor.endpoint == "jobs/job-123"
+
+    # Simulate another execution following a reschedule.
+    sensor.pre_execute(context)
+
+    assert sensor.timeout == 300.0
 
 
 def test_sensor_polls_until_job_finishes(monkeypatch) -> None:
@@ -105,10 +117,19 @@ def test_sensor_polls_until_job_finishes(monkeypatch) -> None:
     monkeypatch.setenv("AIRFLOW_CONN_QUIABO_DEFAULT", "http://quiabo.test")
     monkeypatch.setattr("requests.Session.send", send_request)
     sensor = OcrJobSensor(
-        task_id="poll", endpoint="jobs/job-123",
+        task_id="poll",
+        job={
+            "job_id": "job-123",
+            "job_status": "jobs/job-123",
+            "status": "PENDING",
+            "estimated_completion_at": "2026-12-03T23:15:00+00:00",
+            "estimated_processing_seconds": 120.0,
+        },
         document={"source": "/src/document", "output": "document.pdf"},
     )
 
+    sensor.pre_execute({})
+    assert sensor.timeout == 180.0
     assert not sensor.poke({})
     result = sensor.poke({})
 
