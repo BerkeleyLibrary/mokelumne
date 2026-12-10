@@ -10,10 +10,10 @@ Support the creation of very large batches of PDFs from a single DAG run.
 
 ## Justification
 
-Digitization workflows require that we support running the PDF creation tasks over very many document directories, often numbering into the thousands. (~10,000 is a good limit.) The current `pdf_creation` DAG runs into at least two problems with this:
+Digitization workflows require that we support running the PDF creation tasks over a great number of document directories, often numbering into the thousands. (~10,000 is a good limit.) The current `pdf_creation` DAG runs into at least two problems with this:
 
 1. Because it expands over each document, large batches immediately exceed Airflow's default `max_map_length=1024`.
-2. Even with the limit raised, the generated tens of thousands of Task Instances overwhelm the scheduler, freeze the UI, and require manual intervention to fix.
+2. If the limit is raised, the generated tens of thousands of Task Instances overwhelm the scheduler, freeze the UI, and require manual intervention to fix.
 
 Other issues may arise when mapping over tens of thousands of documents, however these are two we've encountered in the well-resourced staging environment.
 
