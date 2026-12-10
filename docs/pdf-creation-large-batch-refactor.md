@@ -1,30 +1,38 @@
-# Spec for PDF Creation Large Batch Refactor
-## Justification
-Given some of our very large preservation asset directories, a single PDF Creation DAG run can be expected to process thousands of document directories into pdfs.  The current pdf_creation DAG performs some validation, then spreads out all image directories into their own processing task group. This is well over the default, suggested maximum task mapping limit of 1,024.
+---
+ticket: https://ucblib.atlassian.net/browse/AP-948
+---
 
-[linked Jira ticket](https://ucblib.atlassian.net/browse/AP-948)
+# Spec for PDF Creation Large Batch Refactor
 
 ## Goal
-Refactor out the preflight tasks from the current PDF Creation DAG to create a new orchestrator/initiator DAG called `create_pdfs` that will 
- - validate the initial DAG runtime params
- - discover documents
- - chunk the discovered documents into managable batches
- - write these batches into manifest files
- - sequentially run a modified pdf creation DAG with a reference to the orchestrator's run ID to process each batch.
- - collect a modified, machine readable summary from all the batch runs
 
-The current `pdf_creation` DAG should be renamed and refactored to `_create_pdfs__process_batch`. It will now accept a reference ID to the orchestration run, the runtime params, and a path to the batch manifest. It will process the batch and return a machine readable summary.
+Support the creation of very large batches of PDFs from a single DAG run.
 
+## Justification
 
-## Refactor requirement spec
-  - use Airflow v3.3+ patterns
-  - all batch processor runs should be run sequentially, not in parallel
-  - the discover documents task should be refactored to chunk discovered documents into batches that are then written to manifest files.
-  - a manifest file should be a basic txt file with each line representing one 'document' (a directory path containing images that will be processed into a pdf)
-  - the number of documents in a batch should be a new configurable param with a default value
-  - Since one manually triggered orchestrator DAG run could encompass numerous follow on processor runs, all runs that are part of a single manual trigger should share workspace, manifest files, and overall job summary
-  - the html job summary in the current create pdf DAG should be refactored to be a machine readable format (json) that can be read by the orchestrator and ultimately formatted as an html output for all runs after all manifests have been processed
-  - refactor the cleanup to handle the scratch files as well as the manifest files
+Digitization workflows require that we support running the PDF creation tasks over very many document directories, often numbers into the thousands. (~10,000 is a good limit.) The current `pdf_creation` DAG runs into at least two problems with this:
 
+1. First, because it expands over each document, large batches immediately exceed Airflow's default `max_map_length=1024`.
+2. Second, even with the limit raised, the generated tens of thousands of Task Instances overwhelm the scheduler, freeze the UI, and require manual intervention to fix.
 
+Other issues may arise when mapping over tens of thousands of documents, however these are two we've encountered in the well-resourced staging environment.
 
+## Implementation
+
+- Create a new `create_pdfs` DAG to orchestrate the processing of manageable batches of documents:
+  - Support all existing `pdf_creation` params (to be tunneled to the child DAG).
+  - Additionally, support setting the `batch_size` (default: 100).
+  - Handle document discovery. Pass batches to child runs via the `manifest_file` param described below.
+  - Execute child DAGs sequentially: ensure each batch finishes before moving onto the next one.
+  - Collate the results of child DAG runs into a single easy-to-read summary for the user.
+- Rename the existing `pdf_creation` DAG to `_create_pdfs__process_batch` and refactor it to support being called by `create_pdfs`.
+  - Replace document discovery with a new `manifest_file` parameter containing the absolute path to a text file containing the documents for this run to process (newline-separated: one document directory per line).
+  - Refactor the summary to a machine-readable (JSON) format to facilitate collation by the parent DAG.
+  - Ensure that child runs can easily be associated with the parent run that triggered them.
+  - If possible, prevent this from being run manually. It should only be triggered by the `create_pdfs` DAG.
+- Rename the existing `pdf_creation_cleanup` DAG to `clean_up_create_pdfs` and refactor to support the above changes.
+
+## Guidelines
+
+- Minimize the size and quantity of data pushed via XCom. (E.g. this is the motivation behind the `manifest_file` param rather than passing a list.)
+- Ensure `_create_pdfs__process_batch` run directory is a subdirectory of the parent run directory's `./batches`.
