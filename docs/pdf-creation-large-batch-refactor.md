@@ -26,7 +26,7 @@ Other issues may arise when mapping over tens of thousands of documents, however
 - Rename `pdf_creation` to `_create_pdfs__process_batch`. Set `max_active_runs=1` on both DAGs so later parent requests queue and at most one child batch runs at a time across all parents.
 - Give each child a run directory under the parent run's `batches/` directory on shared scratch storage. Before triggering the child, write its manifest there with one document directory per line. Preserve each manifest's contents and order across dispatch retries.
 - Pass the absolute `manifest_file` path to the child. The child derives its expected batch run directory from the configured scratch root and run identifiers. Require the manifest to resolve inside that directory and each entry to resolve to an immediate subdirectory of the validated source. Restrict direct child triggers through Airflow permissions where practical.
-- Pass file paths and run identifiers between DAGs. Keep per-document mapped XCom data scoped to one child batch.
+- Each child reads its manifest, expanding over the document list when spawning processing tasks. The parent passes batch references such as child run IDs and file paths through XCom but reads per-document results from the children's JSON reports on shared scratch storage (to cut down on XCom activity and database load).
 
 ### Child execution and reports
 
