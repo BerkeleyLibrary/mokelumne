@@ -26,6 +26,7 @@ class JobResult(TypedDict):
     output_path: str | None
     date_done: str | None
     error: str | None
+    language: str | None
 
 
 def render_results_html(
@@ -43,7 +44,7 @@ def render_results_html(
     :param language: OCR language code, or an empty string for automatic selection.
     :type language: str
     :param results: Job results with ``job_id``, ``status``, ``output_path``,
-        ``date_done`` and ``error`` keys; ``None`` entries are ignored.
+        ``date_done``, ``error`` and ``language`` keys; ``None`` entries are ignored.
     :type results: Iterable[JobResult | None]
     :returns: The rendered HTML document.
     :rtype: str

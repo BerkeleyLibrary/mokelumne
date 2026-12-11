@@ -356,11 +356,13 @@ class TestPDFCreationDag:
                 "document": {"source": "/src/b", "output": "b.pdf"},
                 "job_id": None, "status": "PROCESSING_FAILED", "output_path": None,
                 "date_done": None, "error": "boom",
+                "language": None,
             },
             {
                 "document": {"source": "/src/a", "output": "a.pdf"},
                 "job_id": "job-1", "status": "PUBLISHED", "output_path": "/dest/a.pdf",
                 "date_done": "2026-11-04T00:00:00+00:00", "error": None,
+                "language": "eng+fra",
             },
         ]
 
