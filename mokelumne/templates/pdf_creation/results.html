@@ -11,7 +11,7 @@
     <dd>{{ source }}</dd>
     <dt>Destination directory</dt>
     <dd>{{ destination }}</dd>
-    <dt>OCR language</dt>
+    <dt>Requested OCR language</dt>
     <dd>{{ language or "automatic" }}</dd>
     <dt>Jobs</dt>
     <dd>{{ total }} total: {{ published|length }} published, {{ skipped|length }} skipped, {{ failed|length }} failed</dd>
@@ -21,13 +21,14 @@
   <h2>Failed ({{ failed|length }})</h2>
   <table>
     <thead>
-      <tr><th>Job</th><th>Status</th><th>Completed At</th><th>Output</th><th>Error</th></tr>
+      <tr><th>Job</th><th>Status</th><th>OCR Language</th><th>Completed At</th><th>Output</th><th>Error</th></tr>
     </thead>
     <tbody>
       {% for job in failed %}
       <tr>
         <td>{{ job.job_id }}</td>
         <td>{{ job.status }}</td>
+        <td>{{ job.language or "N/A" }}</td>
         <td>{{ job.date_done }}</td>
         <td>{{ job.output_path or "" }}</td>
         <td>{{ job.error or "" }}</td>
@@ -41,13 +42,14 @@
   <h2>Skipped ({{ skipped|length }})</h2>
   <table>
     <thead>
-      <tr><th>Document</th><th>Output</th><th>Reason</th></tr>
+      <tr><th>Document</th><th>Output</th><th>OCR Language</th><th>Reason</th></tr>
     </thead>
     <tbody>
       {% for job in skipped %}
       <tr>
         <td>{{ job.document.source }}</td>
         <td>{{ job.output_path or "" }}</td>
+        <td>{{ job.language or "N/A" }}</td>
         <td>PDF already exists.</td>
       </tr>
       {% endfor %}
@@ -59,12 +61,13 @@
   <h2>Published ({{ published|length }})</h2>
   <table>
     <thead>
-      <tr><th>Job</th><th>Completed At</th><th>Output</th></tr>
+      <tr><th>Job</th><th>OCR Language</th><th>Completed At</th><th>Output</th></tr>
     </thead>
     <tbody>
       {% for job in published %}
       <tr>
         <td>{{ job.job_id }}</td>
+        <td>{{ job.language or "N/A" }}</td>
         <td>{{ job.date_done }}</td>
         <td>{{ job.output_path }}</td>
       </tr>
