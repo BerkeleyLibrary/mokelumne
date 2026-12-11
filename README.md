@@ -57,8 +57,9 @@ docker compose down -v --remove-orphans
 
 ## DAG Documentation
 - [GOBI Processing](docs/gobi-processing-dag.md)
-- [PDF Creation](docs/pdf-creation-dag.md)
-- [PDF Creation Cleanup](docs/pdf-creation-cleanup-dag.md)
+- [PDF Creation](docs/pdf-creation/pdf-creation-dag.md)
+- [PDF Creation Cleanup](docs/pdf-creation/pdf-creation-cleanup-dag.md)
+- [PDF Creation Large Batch Refactor](docs/pdf-creation/pdf-creation-large-batch-refactor.md)
 
 ## Testing
 
