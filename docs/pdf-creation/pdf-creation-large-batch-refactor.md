@@ -17,6 +17,14 @@ Digitization workflows require that we support running the PDF creation tasks ov
 
 Other issues may arise when mapping over tens of thousands of documents, however these are two we've encountered in the well-resourced staging environment.
 
+## Implementation PRs
+
+1. [Process one PDF batch end to end](pr-1-process-one-pdf-batch.md). Introduce both new DAGs and use a three-document fixture to verify the manifest and report handoff.
+2. [Orchestrate large PDF runs](pr-2-orchestrate-large-pdf-runs.md). Add sequential dispatch, polling and timeouts, and a single run report.
+3. [Clean up PDF scratch and switch to `create_pdfs`](pr-3-clean-up-pdf-scratch.md). Apply safe cleanup to the new workflow and switch the production entry point.
+
+The implementation below describes the completed workflow. Keep `mokelumne/dags/pdf_creation.py` in service through the first two PRs.
+
 ## Implementation
 
 ### Batching and manifests
