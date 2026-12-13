@@ -306,8 +306,13 @@ def pdf_creation(): # pylint: disable=too-many-locals
             ti: TaskInstance
         ) -> dict:
             """Return a standardized pdf_utils.DocumentStatus summary for the doc
-
             Handles skips, exceptions, and success-cases."""
+
+            language = ti.xcom_pull(
+                task_ids="process_document.determine_language",
+                key="return_value",
+                map_indexes=ti.map_index,
+            )
 
             for task_id in (
                 "process_document.publish_pdf",
@@ -321,7 +326,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
                     map_indexes=ti.map_index,
                 )
                 if status is not None:
-                    return status
+                    return status | {"language": language}
 
             return {
                 "document": document,
@@ -330,6 +335,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
                 "output_path": None,
                 "date_done": datetime.now(timezone.utc).isoformat(),
                 "error": "Processing ended without a recorded status; see task logs.",
+                "language": language,
             }
 
         processed_check = check_if_processed(

@@ -165,20 +165,105 @@ def test_existing_pdf_records_status_and_skips(tmp_path: Path) -> None:
     )
 
 
-def test_return_document_status_recovers_skip_status() -> None:
-    """Retrieve the skip status from the check task for the same mapped document."""
+@pytest.mark.parametrize(
+    "status, status_task, language",
+    [
+        pytest.param(
+            "PUBLISHED", "publish_pdf", "eng+spa+fra+ita+deu",
+            id="published-parameter-language",
+        ),
+        pytest.param(
+            "PUBLISHED", "publish_pdf", "fra",
+            id="published-alma-language",
+        ),
+        pytest.param(
+            "PDF_VALIDATION_FAILED", "validate_pdf", "eng",
+            id="validation-failed",
+        ),
+        pytest.param(
+            "OCR_JOB_FAILED", "check_job_status", "spa",
+            id="ocr-failed",
+        ),
+        pytest.param(
+            "PUBLISH_FAILED", "publish_pdf", "eng",
+            id="publish-failed",
+        ),
+        pytest.param(
+            "PDF_ALREADY_EXISTS", "check_if_processed", None,
+            id="skipped",
+        ),
+    ],
+)
+def test_return_document_status_recovers_status_and_language(
+    status: str, status_task: str, language: str | None,
+) -> None:
+    """Retrieve the status and language for the same mapped document."""
     document = {"source": "/source/document", "output": "document.pdf"}
-    skipped = {"document": document, "status": "PDF_ALREADY_EXISTS"}
+    recorded_status = {"document": document, "status": status}
     ti = Mock(map_index=2)
-    ti.xcom_pull.side_effect = [None, None, None, skipped]
 
-    assert task_function("return_document_status")(document, ti) == skipped
-    assert ti.xcom_pull.call_args_list == [
-        call(task_ids="process_document.publish_pdf", key="document_status", map_indexes=2),
-        call(task_ids="process_document.validate_pdf", key="document_status", map_indexes=2),
-        call(task_ids="process_document.check_job_status", key="document_status", map_indexes=2),
-        call(task_ids="process_document.check_if_processed", key="document_status", map_indexes=2),
+    task_ids = (
+        "publish_pdf",
+        "validate_pdf",
+        "check_job_status",
+        "check_if_processed",
+    )
+
+    ti.xcom_pull.side_effect = [
+        language,
+        *(
+            recorded_status if task_id == status_task else None
+            for task_id in task_ids
+        ),
     ]
+
+    assert task_function("return_document_status")(document, ti) == {
+        **recorded_status,
+        "language": language,
+    }
+
+    assert ti.xcom_pull.call_args_list == [
+        call(
+            task_ids="process_document.determine_language",
+            key="return_value",
+            map_indexes=2,
+        ),
+        *(
+            call(
+                task_ids=f"process_document.{task_id}",
+                key="document_status",
+                map_indexes=2,
+            )
+            for task_id in task_ids[:task_ids.index(status_task) + 1]
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    "language",
+    [
+        pytest.param("eng+fra", id="language-determined"),
+        pytest.param(None, id="language-not-determined"),
+    ],
+)
+def test_return_document_status_without_recorded_status(
+    language: str | None,
+) -> None:
+    """Preserve the language when processing ends without a recorded status."""
+    document = {"source": "/source/document", "output": "document.pdf"}
+    ti = Mock(map_index=2)
+    ti.xcom_pull.side_effect = [language, None, None, None, None]
+
+    result = task_function("return_document_status")(document, ti)
+
+    assert result["document"] == document
+    assert result["status"] == "PROCESSING_FAILED"
+    assert result["language"] == language
+    assert result["job_id"] is None
+    assert result["output_path"] is None
+    assert result["error"] == (
+        "Processing ended without a recorded status; see task logs."
+    )
 
 
 def test_language_and_images_can_run_in_parallel() -> None:
