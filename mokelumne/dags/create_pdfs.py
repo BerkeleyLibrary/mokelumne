@@ -34,8 +34,12 @@ PROCESSING_PARAMS = {
     ),
     "destination_subdirectory": Param("", type="string", title="Destination subdirectory"),
     "language": Param(pdf_utils.DEFAULT_OCR_LANGUAGES, type="string", title="OCR language"),
-    "timeout_scaling_factor": Param(1.5, type="number", minimum=1.0, title="Timeout scaling factor"),
-    "max_resolution": Param(200, type="integer", minimum=150, maximum=600, title="Maximum resolution"),
+    "timeout_scaling_factor": Param(
+        1.5, type="number", minimum=1.0, title="Timeout scaling factor",
+    ),
+    "max_resolution": Param(
+        200, type="integer", minimum=150, maximum=600, title="Maximum resolution",
+    ),
 }
 SUCCESSFUL_DOCUMENT_STATES = {
     pdf_utils.DocumentStatus.PUBLISHED,
@@ -45,6 +49,14 @@ SUCCESSFUL_DOCUMENT_STATES = {
 RUN_ID_TEMPLATE = "{{ run_id | pprint }}"
 RUN_PARAMS_TEMPLATE = cast(dict[str, Any], "{{ params }}")
 
+# Labels mapped tasks by their document's containing directory name.
+TASKFLOW_DOCUMENT_INDEX = (
+    "{{ task.op_kwargs['document']['source'].rstrip('/').rsplit('/', 1)[-1] }}"
+)
+HTTP_DOCUMENT_INDEX = (
+    "{{ task.document['source'].rstrip('/').rsplit('/', 1)[-1] }}"
+)
+
 
 def _push_document_status(ti: TaskInstance, status: pdf_utils.DocumentStatus) -> None:
     """Write the document status to the task instance's XCom."""
@@ -53,7 +65,10 @@ def _push_document_status(ti: TaskInstance, status: pdf_utils.DocumentStatus) ->
 
 @dag(
     dag_id=pdf_batch.PARENT_DAG_ID,
-    description=f"Create searchable PDFs from a single batch of up to {pdf_batch.MAX_DOCUMENTS} documents",
+    description=(
+        "Create searchable PDFs from a single batch of up to "
+        f"{pdf_batch.MAX_DOCUMENTS} documents"
+    ),
     schedule=None,
     catchup=False,
     is_paused_upon_creation=True,
@@ -107,7 +122,9 @@ def create_pdfs() -> None:
         counts = Counter(result["status"] for result in results)
         logger.info("PDF batch %s results from %s: %s", batch.name, report, dict(counts))
         if counts.keys() - SUCCESSFUL_DOCUMENT_STATES:
-            raise AirflowFailException("Some documents failed to publish. See the PDF batch report.")
+            raise AirflowFailException(
+                "Some documents failed to publish. See the PDF batch report."
+            )
 
     prepared = prepare_batch(parent_run_id=RUN_ID_TEMPLATE, run_params=RUN_PARAMS_TEMPLATE)
     dispatch = TriggerDagRunOperator(
@@ -126,6 +143,195 @@ def create_pdfs() -> None:
         retries=0,
     )
     dispatch >> read_batch_report(parent_run_id=RUN_ID_TEMPLATE)
+
+
+@task(map_index_template=TASKFLOW_DOCUMENT_INDEX)
+def check_if_processed(
+    document: pdf_utils.DocumentWorkItem,
+    destination: str,
+    ti: TaskInstance | None = None,
+) -> None:
+    """Skip documents whose destination PDF already exists."""
+    assert ti is not None
+    destination_path = Path(destination)
+    if pdf_utils.output_exists(destination_path, document["output"]):
+        existing_filepath = destination_path / document["output"]
+        _push_document_status(
+            ti,
+            pdf_utils.DocumentStatus(
+                document=document,
+                status=pdf_utils.DocumentStatus.PDF_ALREADY_EXISTS,
+                output_path=existing_filepath,
+            )
+        )
+        raise AirflowSkipException(
+            f"Skipping document because output PDF already exists: {existing_filepath}"
+        )
+
+
+@task(map_index_template=TASKFLOW_DOCUMENT_INDEX)
+def prepare_workspace(document: pdf_utils.DocumentWorkItem, run_path: str) -> str:
+    """Create the document workspace and return its path."""
+    workspace_path = pdf_utils.prepare_workspace(
+        Path(run_path), Path(document["source"]).name,
+    )
+    logger.info("Prepared document workspace: %s", workspace_path)
+    return str(workspace_path)
+
+
+@task(map_index_template=TASKFLOW_DOCUMENT_INDEX)
+def determine_language(document: pdf_utils.DocumentWorkItem, language: str) -> str:
+    """Determine the document's OCR languages."""
+    language = pdf_utils.determine_language(language, Path(document["source"]).name)
+    logger.info("Using OCR language(s): %s", language)
+    return language
+
+
+@task(map_index_template=TASKFLOW_DOCUMENT_INDEX)
+def prepare_images(
+    document: pdf_utils.DocumentWorkItem,
+    workspace_path: str,
+    max_resolution: int,
+) -> str:
+    """Prepare derivative images and return the Tesseract file list path."""
+    file_list_path = pdf_utils.prepare_images(
+        Path(document["source"]), Path(workspace_path), max_resolution,
+    )
+    logger.info("Prepared Tesseract file list: %s", file_list_path)
+    return str(file_list_path)
+
+
+@task(map_index_template=TASKFLOW_DOCUMENT_INDEX)
+def check_job_status(
+    document: pdf_utils.DocumentWorkItem,
+    job: dict,
+    ti: TaskInstance | None = None,
+) -> dict:
+    """Fail unsuccessful OCR jobs and return successful jobs with a completion time."""
+
+    assert ti is not None
+    if "SUCCESS" != (status := job.get("status", "UNKNOWN")):
+        job_id = job.get("id", "UNKNOWN")
+        result = job.get('result', 'UNKNOWN')
+        errmsg = f"Job '{job_id}' {status}: {result}"
+        _push_document_status(
+            ti,
+            pdf_utils.DocumentStatus(
+                document=document,
+                status=pdf_utils.DocumentStatus.ERROR_OCR_JOB_UNSUCCESSFUL,
+                job_id=job_id,
+                error=errmsg,
+            )
+        )
+        raise AirflowFailException(errmsg)
+
+    return job | {
+        "date_done": job.get("date_done") or datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@task(map_index_template=TASKFLOW_DOCUMENT_INDEX)
+def validate_pdf(
+    document: pdf_utils.DocumentWorkItem,
+    job: dict,
+    ti: TaskInstance | None = None,
+) -> dict:
+    """Validate the generated PDF before allowing publication."""
+    assert ti is not None
+    output_path = Path(job["result"]["output_path"])
+    valid, errmsg = pdf_utils.validate_pdf(output_path, job["result"]["sha256"])
+    if not valid:
+        _push_document_status(
+            ti,
+            pdf_utils.DocumentStatus(
+                document=document,
+                status=pdf_utils.DocumentStatus.ERROR_PDF_INVALID,
+                job_id=job.get("id", "UNKNOWN"),
+                date_done=job["date_done"],
+                output_path=output_path,
+                error=errmsg,
+            )
+        )
+        raise AirflowFailException(errmsg)
+
+    return job
+
+
+@task(map_index_template=TASKFLOW_DOCUMENT_INDEX)
+def publish_pdf(
+    document: pdf_utils.DocumentWorkItem,
+    job: dict,
+    destination: str,
+    ti: TaskInstance | None = None,
+) -> dict:
+    """Move a validated PDF to its destination and record publication status."""
+    assert ti is not None
+    output_path = Path(job["result"]["output_path"])
+    try:
+        published_path = pdf_utils.publish_pdf(
+            output_path,
+            Path(destination),
+        )
+    except OSError as e:
+        _push_document_status(
+            ti,
+            pdf_utils.DocumentStatus(
+                document=document,
+                status=pdf_utils.DocumentStatus.ERROR_PUBLISHING,
+                job_id=job.get("id", "UNKNOWN"),
+                date_done=job["date_done"],
+                output_path=output_path,
+                error=str(e),
+            )
+        )
+        raise AirflowFailException(e)
+
+    logger.info("Published PDF: %s", published_path)
+    _push_document_status(
+        ti,
+        pdf_utils.DocumentStatus(
+            document=document,
+            status=pdf_utils.DocumentStatus.PUBLISHED,
+            job_id=job.get("id", "UNKNOWN"),
+            date_done=job["date_done"],
+            output_path=published_path,
+        )
+    )
+    return document
+
+
+@task(map_index_template=TASKFLOW_DOCUMENT_INDEX, trigger_rule="all_done")
+def return_document_status(
+    document: pdf_utils.DocumentWorkItem,
+    ti: TaskInstance | None = None,
+) -> dict:
+    """Return the outcome for this mapped document."""
+
+    assert ti is not None
+    # Look for a status from the furthest stage first, using this document's map index.
+    # Fall back to a generic failure if no stage recorded an outcome.
+    for task_id in (
+        "process_document.publish_pdf",
+        "process_document.validate_pdf",
+        "process_document.check_job_status",
+        "process_document.check_if_processed",
+    ):
+        status = ti.xcom_pull(
+            task_ids=task_id,
+            key="document_status",
+            map_indexes=ti.map_index,
+        )
+        if status is not None:
+            return cast(dict[str, Any], status)
+
+    return {
+        "document": document,
+        "job_id": None,
+        "status": pdf_utils.DocumentStatus.ERROR_PROCESSING,
+        "output_path": None,
+        "date_done": datetime.now(timezone.utc).isoformat(),
+        "error": "Processing ended without a recorded status; see task logs.",
+    }
 
 
 @dag(
@@ -175,7 +381,9 @@ def process_pdf_batch() -> None:
         }
 
     @task
-    def load_manifest(batch: str, source: str, manifest_file: str) -> list[pdf_utils.DocumentWorkItem]:
+    def load_manifest(
+        batch: str, source: str, manifest_file: str,
+    ) -> list[pdf_utils.DocumentWorkItem]:
         """Return the validated documents in manifest order for task mapping.
 
         :param str batch: Expected batch directory.
@@ -187,7 +395,9 @@ def process_pdf_batch() -> None:
         return pdf_batch.read_manifest(Path(batch), manifest_file, Path(source))
 
     @task
-    def fetch_ocr_languages(documents: list[pdf_utils.DocumentWorkItem], destination: str) -> list[str]:
+    def fetch_ocr_languages(
+        documents: list[pdf_utils.DocumentWorkItem], destination: str,
+    ) -> list[str]:
         """Fetch Quiabo's language list when at least one document needs OCR.
 
         :param list[pdf_utils.DocumentWorkItem] documents: Work items in the batch.
@@ -206,193 +416,6 @@ def process_pdf_batch() -> None:
         available_languages: list[str],
     ):
         """Processes a single document directory into a PDF using Quiabo"""
-
-        # Labels mapped tasks by their document's containing directory name.
-        TASKFLOW_DOCUMENT_INDEX = (
-            "{{ task.op_kwargs['document']['source'].rstrip('/').rsplit('/', 1)[-1] }}"
-        )
-        HTTP_DOCUMENT_INDEX = (
-            "{{ task.document['source'].rstrip('/').rsplit('/', 1)[-1] }}"
-        )
-
-        @task(map_index_template=TASKFLOW_DOCUMENT_INDEX)
-        def check_if_processed(
-            document: pdf_utils.DocumentWorkItem,
-            destination: str,
-            ti: TaskInstance | None = None,
-        ) -> None:
-            """Skip documents whose destination PDF already exists."""
-            assert ti is not None
-            destination_path = Path(destination)
-            if pdf_utils.output_exists(destination_path, document["output"]):
-                existing_filepath = destination_path / document["output"]
-                _push_document_status(
-                    ti,
-                    pdf_utils.DocumentStatus(
-                        document=document,
-                        status=pdf_utils.DocumentStatus.PDF_ALREADY_EXISTS,
-                        output_path=existing_filepath,
-                    )
-                )
-                raise AirflowSkipException(
-                    f"Skipping document because output PDF already exists: {existing_filepath}"
-                )
-
-        @task(map_index_template=TASKFLOW_DOCUMENT_INDEX)
-        def prepare_workspace(document: pdf_utils.DocumentWorkItem, run_path: str) -> str:
-            """Create the document workspace and return its path."""
-            workspace_path = pdf_utils.prepare_workspace(
-                Path(run_path), Path(document["source"]).name,
-            )
-            logger.info("Prepared document workspace: %s", workspace_path)
-            return str(workspace_path)
-
-        @task(map_index_template=TASKFLOW_DOCUMENT_INDEX)
-        def determine_language(document: pdf_utils.DocumentWorkItem, language: str) -> str:
-            """Determine the document's OCR languages."""
-            language = pdf_utils.determine_language(language, Path(document["source"]).name)
-            logger.info("Using OCR language(s): %s", language)
-            return language
-
-        @task(map_index_template=TASKFLOW_DOCUMENT_INDEX)
-        def prepare_images(
-            document: pdf_utils.DocumentWorkItem,
-            workspace_path: str,
-            max_resolution: int,
-        ) -> str:
-            """Prepare derivative images and return the Tesseract file list path."""
-            file_list_path = pdf_utils.prepare_images(
-                Path(document["source"]), Path(workspace_path), max_resolution,
-            )
-            logger.info("Prepared Tesseract file list: %s", file_list_path)
-            return str(file_list_path)
-
-        @task(map_index_template=TASKFLOW_DOCUMENT_INDEX)
-        def check_job_status(
-            document: pdf_utils.DocumentWorkItem,
-            job: dict,
-            ti: TaskInstance | None = None,
-        ) -> dict:
-            """Fail unsuccessful OCR jobs and return successful jobs with a completion time."""
-
-            assert ti is not None
-            if "SUCCESS" != (status := job.get("status", "UNKNOWN")):
-                job_id = job.get("id", "UNKNOWN")
-                result = job.get('result', 'UNKNOWN')
-                errmsg = f"Job '{job_id}' {status}: {result}"
-                _push_document_status(
-                    ti,
-                    pdf_utils.DocumentStatus(
-                        document=document,
-                        status=pdf_utils.DocumentStatus.ERROR_OCR_JOB_UNSUCCESSFUL,
-                        job_id=job_id,
-                        error=errmsg,
-                    )
-                )
-                raise AirflowFailException(errmsg)
-
-            return job | {"date_done": job.get("date_done") or datetime.now(timezone.utc).isoformat()}
-
-        @task(map_index_template=TASKFLOW_DOCUMENT_INDEX)
-        def validate_pdf(
-            document: pdf_utils.DocumentWorkItem,
-            job: dict,
-            ti: TaskInstance | None = None,
-        ) -> dict:
-            """Validate the generated PDF before allowing publication."""
-            assert ti is not None
-            output_path = Path(job["result"]["output_path"])
-            valid, errmsg = pdf_utils.validate_pdf(output_path, job["result"]["sha256"])
-            if not valid:
-                _push_document_status(
-                    ti,
-                    pdf_utils.DocumentStatus(
-                        document=document,
-                        status=pdf_utils.DocumentStatus.ERROR_PDF_INVALID,
-                        job_id=job.get("id", "UNKNOWN"),
-                        date_done=job["date_done"],
-                        output_path=output_path,
-                        error=errmsg,
-                    )
-                )
-                raise AirflowFailException(errmsg)
-
-            return job
-
-        @task(map_index_template=TASKFLOW_DOCUMENT_INDEX)
-        def publish_pdf(
-            document: pdf_utils.DocumentWorkItem,
-            job: dict,
-            destination: str,
-            ti: TaskInstance | None = None,
-        ) -> dict:
-            """Move a validated PDF to its destination and record publication status."""
-            assert ti is not None
-            output_path = Path(job["result"]["output_path"])
-            try:
-                published_path = pdf_utils.publish_pdf(
-                    output_path,
-                    Path(destination),
-                )
-            except OSError as e:
-                _push_document_status(
-                    ti,
-                    pdf_utils.DocumentStatus(
-                        document=document,
-                        status=pdf_utils.DocumentStatus.ERROR_PUBLISHING,
-                        job_id=job.get("id", "UNKNOWN"),
-                        date_done=job["date_done"],
-                        output_path=output_path,
-                        error=str(e),
-                    )
-                )
-                raise AirflowFailException(e)
-
-            logger.info("Published PDF: %s", published_path)
-            _push_document_status(
-                ti,
-                pdf_utils.DocumentStatus(
-                    document=document,
-                    status=pdf_utils.DocumentStatus.PUBLISHED,
-                    job_id=job.get("id", "UNKNOWN"),
-                    date_done=job["date_done"],
-                    output_path=published_path,
-                )
-            )
-            return document
-
-        @task(map_index_template=TASKFLOW_DOCUMENT_INDEX, trigger_rule="all_done")
-        def return_document_status(
-            document: pdf_utils.DocumentWorkItem,
-            ti: TaskInstance | None = None,
-        ) -> dict:
-            """Return the outcome for this mapped document."""
-
-            assert ti is not None
-            # Look for a status from the furthest stage first, using this document's map index.
-            # Fall back to a generic failure if no stage recorded an outcome.
-            for task_id in (
-                "process_document.publish_pdf",
-                "process_document.validate_pdf",
-                "process_document.check_job_status",
-                "process_document.check_if_processed",
-            ):
-                status = ti.xcom_pull(
-                    task_ids=task_id,
-                    key="document_status",
-                    map_indexes=ti.map_index,
-                )
-                if status is not None:
-                    return cast(dict[str, Any], status)
-
-            return {
-                "document": document,
-                "job_id": None,
-                "status": pdf_utils.DocumentStatus.ERROR_PROCESSING,
-                "output_path": None,
-                "date_done": datetime.now(timezone.utc).isoformat(),
-                "error": "Processing ended without a recorded status; see task logs.",
-            }
 
         processed_check = check_if_processed(
             document=document,
@@ -446,12 +469,17 @@ def process_pdf_batch() -> None:
         """
         normalized = pdf_utils.normalize_results(results)
         by_source = {result["document"]["source"]: result for result in normalized}
-        if len(normalized) != len(documents) or by_source.keys() != {doc["source"] for doc in documents}:
+        if (
+            len(normalized) != len(documents)
+            or by_source.keys() != {doc["source"] for doc in documents}
+        ):
             raise AirflowFailException("Document results do not match the PDF batch manifest.")
         report = [by_source[doc["source"]] for doc in documents]
         pdf_batch.write_report(Path(batch), report)
         if any(result["status"] not in SUCCESSFUL_DOCUMENT_STATES for result in report):
-            raise AirflowFailException("Some documents failed to publish. See the PDF batch report.")
+            raise AirflowFailException(
+                "Some documents failed to publish. See the PDF batch report."
+            )
 
     paths = batch_paths(child_run_id=RUN_ID_TEMPLATE, run_params=RUN_PARAMS_TEMPLATE)
     documents = load_manifest(
