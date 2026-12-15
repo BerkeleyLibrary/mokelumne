@@ -14,8 +14,9 @@ from pathlib import Path
 from typing import Any, cast
 
 from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
-from airflow.sdk import Param, TaskInstance, Variable, dag, get_current_context, task, task_group
+from airflow.sdk import Param, Variable, dag, task, task_group
 from airflow.sdk.exceptions import AirflowFailException, AirflowSkipException
+from airflow.sdk.types import TaskInstance
 
 from mokelumne.util import pdf_batch, pdf_utils, storage
 
@@ -40,6 +41,14 @@ SUCCESSFUL_DOCUMENT_STATES = {
     pdf_utils.DocumentStatus.PUBLISHED,
     pdf_utils.DocumentStatus.PDF_ALREADY_EXISTS,
 }
+# Native rendering otherwise interprets a numeric run ID as an integer.
+RUN_ID_TEMPLATE = "{{ run_id | pprint }}"
+RUN_PARAMS_TEMPLATE = cast(dict[str, Any], "{{ params }}")
+
+
+def _push_document_status(ti: TaskInstance, status: pdf_utils.DocumentStatus) -> None:
+    """Write the document status to the task instance's XCom."""
+    ti.xcom_push(key=cast(str, status["key"]), value=status["value"])
 
 
 @dag(
@@ -56,17 +65,22 @@ def create_pdfs() -> None:
     """Prepare a manifest, trigger its child, and read the child's report."""
 
     @task(multiple_outputs=True)
-    def prepare_batch() -> dict[str, Any]:
+    def prepare_batch(parent_run_id: str, run_params: dict[str, Any]) -> dict[str, Any]:
         """Return the child run ID and processing configuration.
 
+        :param str parent_run_id: ID of the parent Dag run.
+        :param run_params: Rendered Dag run parameters.
+        :type run_params: dict[str, Any]
         :returns: The trigger arguments for the planned batch.
         :rtype: dict[str, Any]
         """
-        context = get_current_context()
-        processing = {key: context["params"][key] for key in PROCESSING_PARAMS}
-        source = pdf_batch.volume_directory(processing["source_volume"], processing["source_subdirectory"])
-        pdf_batch.volume_directory(processing["destination_volume"], processing["destination_subdirectory"])
-        parent_run_id = context["run_id"]
+        processing = {key: run_params[key] for key in PROCESSING_PARAMS}
+        source = pdf_batch.volume_directory(
+            processing["source_volume"], processing["source_subdirectory"],
+        )
+        pdf_batch.volume_directory(
+            processing["destination_volume"], processing["destination_subdirectory"],
+        )
         batch = pdf_batch.batch_directory(Variable.get("pdf_creation_scratch_base"), parent_run_id)
         manifest = pdf_batch.checked_scratch_path(batch / pdf_batch.MANIFEST_NAME)
         if not manifest.is_file():
@@ -74,16 +88,17 @@ def create_pdfs() -> None:
             documents = pdf_utils.discover_documents(source)
             batch.parent.mkdir(parents=True, exist_ok=True)
             manifest = pdf_batch.write_manifest(batch, documents)
-        return {
-            "child_run_id": batch.name,
-            "child_conf": processing | {"parent_run_id": parent_run_id, "manifest_file": str(manifest)},
-        }
+        child_conf = processing | {"parent_run_id": parent_run_id, "manifest_file": str(manifest)}
+        return {"child_run_id": batch.name, "child_conf": child_conf}
 
     @task(do_xcom_push=False)
-    def read_batch_report() -> None:
-        """Read the child's report from scratch and surface the batch outcome."""
+    def read_batch_report(parent_run_id: str) -> None:
+        """Read the child's report from scratch and surface the batch outcome.
+
+        :param str parent_run_id: ID of the parent Dag run.
+        """
         batch = pdf_batch.batch_directory(
-            Variable.get("pdf_creation_scratch_base"), get_current_context()["run_id"],
+            Variable.get("pdf_creation_scratch_base"), parent_run_id,
         )
         report = pdf_batch.checked_scratch_path(batch / pdf_batch.REPORT_NAME)
         results = json.loads(report.read_text(encoding="utf-8"))
@@ -94,7 +109,7 @@ def create_pdfs() -> None:
         if counts.keys() - SUCCESSFUL_DOCUMENT_STATES:
             raise AirflowFailException("Some documents failed to publish. See the PDF batch report.")
 
-    prepared = prepare_batch()
+    prepared = prepare_batch(parent_run_id=RUN_ID_TEMPLATE, run_params=RUN_PARAMS_TEMPLATE)
     dispatch = TriggerDagRunOperator(
         task_id="dispatch_batch",
         trigger_dag_id=pdf_batch.CHILD_DAG_ID,
@@ -110,7 +125,7 @@ def create_pdfs() -> None:
         poke_interval=5,
         retries=0,
     )
-    dispatch >> read_batch_report()
+    dispatch >> read_batch_report(parent_run_id=RUN_ID_TEMPLATE)
 
 
 @dag(
@@ -131,23 +146,33 @@ def process_pdf_batch() -> None:
     """Map the existing PDF document workflow over the manifest."""
 
     @task(multiple_outputs=True)
-    def batch_paths() -> dict[str, str]:
+    def batch_paths(child_run_id: str, run_params: dict[str, Any]) -> dict[str, str]:
         """Validate the child run and resolve its input and output directories.
 
+        :param str child_run_id: ID of the child Dag run.
+        :param run_params: Rendered Dag run parameters.
+        :type run_params: dict[str, Any]
         :returns: Validated source, destination, batch, and workspace paths.
         :rtype: dict[str, str]
         """
-        context = get_current_context()
-        params = context["params"]
         batch = pdf_batch.batch_directory(
-            Variable.get("pdf_creation_scratch_base"), params["parent_run_id"],
+            Variable.get("pdf_creation_scratch_base"), run_params["parent_run_id"],
         )
-        if context["run_id"] != batch.name:
+        if child_run_id != batch.name:
             raise AirflowFailException("This child run ID does not match its PDF batch.")
-        source = pdf_batch.volume_directory(params["source_volume"], params["source_subdirectory"])
-        destination = pdf_batch.volume_directory(params["destination_volume"], params["destination_subdirectory"])
+        source = pdf_batch.volume_directory(
+            run_params["source_volume"], run_params["source_subdirectory"],
+        )
+        destination = pdf_batch.volume_directory(
+            run_params["destination_volume"], run_params["destination_subdirectory"],
+        )
         workspace = pdf_batch.checked_scratch_path(batch / "work")
-        return {"source": str(source), "destination": str(destination), "batch": str(batch), "work": str(workspace)}
+        return {
+            "source": str(source),
+            "destination": str(destination),
+            "batch": str(batch),
+            "work": str(workspace),
+        }
 
     @task
     def load_manifest(batch: str, source: str, manifest_file: str) -> list[pdf_utils.DocumentWorkItem]:
@@ -194,14 +219,16 @@ def process_pdf_batch() -> None:
         def check_if_processed(
             document: pdf_utils.DocumentWorkItem,
             destination: str,
-            ti: TaskInstance,
+            ti: TaskInstance | None = None,
         ) -> None:
             """Skip documents whose destination PDF already exists."""
+            assert ti is not None
             destination_path = Path(destination)
             if pdf_utils.output_exists(destination_path, document["output"]):
                 existing_filepath = destination_path / document["output"]
-                ti.xcom_push(
-                    **pdf_utils.DocumentStatus(
+                _push_document_status(
+                    ti,
+                    pdf_utils.DocumentStatus(
                         document=document,
                         status=pdf_utils.DocumentStatus.PDF_ALREADY_EXISTS,
                         output_path=existing_filepath,
@@ -244,16 +271,18 @@ def process_pdf_batch() -> None:
         def check_job_status(
             document: pdf_utils.DocumentWorkItem,
             job: dict,
-            ti: TaskInstance,
+            ti: TaskInstance | None = None,
         ) -> dict:
             """Fail unsuccessful OCR jobs and return successful jobs with a completion time."""
 
+            assert ti is not None
             if "SUCCESS" != (status := job.get("status", "UNKNOWN")):
                 job_id = job.get("id", "UNKNOWN")
                 result = job.get('result', 'UNKNOWN')
                 errmsg = f"Job '{job_id}' {status}: {result}"
-                ti.xcom_push(
-                    **pdf_utils.DocumentStatus(
+                _push_document_status(
+                    ti,
+                    pdf_utils.DocumentStatus(
                         document=document,
                         status=pdf_utils.DocumentStatus.ERROR_OCR_JOB_UNSUCCESSFUL,
                         job_id=job_id,
@@ -268,14 +297,16 @@ def process_pdf_batch() -> None:
         def validate_pdf(
             document: pdf_utils.DocumentWorkItem,
             job: dict,
-            ti: TaskInstance,
+            ti: TaskInstance | None = None,
         ) -> dict:
             """Validate the generated PDF before allowing publication."""
+            assert ti is not None
             output_path = Path(job["result"]["output_path"])
             valid, errmsg = pdf_utils.validate_pdf(output_path, job["result"]["sha256"])
             if not valid:
-                ti.xcom_push(
-                    **pdf_utils.DocumentStatus(
+                _push_document_status(
+                    ti,
+                    pdf_utils.DocumentStatus(
                         document=document,
                         status=pdf_utils.DocumentStatus.ERROR_PDF_INVALID,
                         job_id=job.get("id", "UNKNOWN"),
@@ -293,9 +324,10 @@ def process_pdf_batch() -> None:
             document: pdf_utils.DocumentWorkItem,
             job: dict,
             destination: str,
-            ti: TaskInstance,
+            ti: TaskInstance | None = None,
         ) -> dict:
             """Move a validated PDF to its destination and record publication status."""
+            assert ti is not None
             output_path = Path(job["result"]["output_path"])
             try:
                 published_path = pdf_utils.publish_pdf(
@@ -303,8 +335,9 @@ def process_pdf_batch() -> None:
                     Path(destination),
                 )
             except OSError as e:
-                ti.xcom_push(
-                    **pdf_utils.DocumentStatus(
+                _push_document_status(
+                    ti,
+                    pdf_utils.DocumentStatus(
                         document=document,
                         status=pdf_utils.DocumentStatus.ERROR_PUBLISHING,
                         job_id=job.get("id", "UNKNOWN"),
@@ -316,8 +349,9 @@ def process_pdf_batch() -> None:
                 raise AirflowFailException(e)
 
             logger.info("Published PDF: %s", published_path)
-            ti.xcom_push(
-                **pdf_utils.DocumentStatus(
+            _push_document_status(
+                ti,
+                pdf_utils.DocumentStatus(
                     document=document,
                     status=pdf_utils.DocumentStatus.PUBLISHED,
                     job_id=job.get("id", "UNKNOWN"),
@@ -330,10 +364,11 @@ def process_pdf_batch() -> None:
         @task(map_index_template=TASKFLOW_DOCUMENT_INDEX, trigger_rule="all_done")
         def return_document_status(
             document: pdf_utils.DocumentWorkItem,
-            ti: TaskInstance
+            ti: TaskInstance | None = None,
         ) -> dict:
             """Return the outcome for this mapped document."""
 
+            assert ti is not None
             # Look for a status from the furthest stage first, using this document's map index.
             # Fall back to a generic failure if no stage recorded an outcome.
             for task_id in (
@@ -348,7 +383,7 @@ def process_pdf_batch() -> None:
                     map_indexes=ti.map_index,
                 )
                 if status is not None:
-                    return status
+                    return cast(dict[str, Any], status)
 
             return {
                 "document": document,
@@ -418,7 +453,7 @@ def process_pdf_batch() -> None:
         if any(result["status"] not in SUCCESSFUL_DOCUMENT_STATES for result in report):
             raise AirflowFailException("Some documents failed to publish. See the PDF batch report.")
 
-    paths = batch_paths()
+    paths = batch_paths(child_run_id=RUN_ID_TEMPLATE, run_params=RUN_PARAMS_TEMPLATE)
     documents = load_manifest(
         batch=paths["batch"],
         source=paths["source"],
