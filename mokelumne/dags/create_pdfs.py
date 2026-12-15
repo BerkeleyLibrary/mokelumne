@@ -1,4 +1,9 @@
-"""Run one manifest-backed PDF batch through a parent and child DAG."""
+"""Run one PDF batch through a parent and child Dag.
+
+The parent ``create_pdfs`` writes ``manifest.txt`` on shared scratch and starts
+``_create_pdfs__process_batch``. The child maps one task group per listed document
+and writes ``report.json`` for the parent to read.
+"""
 
 import json
 import logging
@@ -97,6 +102,7 @@ def create_pdfs() -> None:
         conf=cast(dict[str, Any], prepared["child_conf"]),
         logical_date=None,
         wait_for_completion=True,
+        # Let the parent read the batch report even when the child fails.
         allowed_states=["success", "failed"],
         failed_states=[],
         fail_when_dag_is_paused=True,
@@ -326,10 +332,10 @@ def process_pdf_batch() -> None:
             document: pdf_utils.DocumentWorkItem,
             ti: TaskInstance
         ) -> dict:
-            """Return a standardized pdf_utils.DocumentStatus summary for the doc
+            """Return the outcome for this mapped document."""
 
-            Handles skips, exceptions, and success-cases."""
-
+            # Look for a status from the furthest stage first, using this document's map index.
+            # Fall back to a generic failure if no stage recorded an outcome.
             for task_id in (
                 "process_document.publish_pdf",
                 "process_document.validate_pdf",
@@ -412,14 +418,19 @@ def process_pdf_batch() -> None:
         if any(result["status"] not in SUCCESSFUL_DOCUMENT_STATES for result in report):
             raise AirflowFailException("Some documents failed to publish. See the PDF batch report.")
 
-    batch = batch_paths()
-    documents = load_manifest(batch["batch"], batch["source"], "{{ params.manifest_file }}")
+    paths = batch_paths()
+    documents = load_manifest(
+        batch=paths["batch"],
+        source=paths["source"],
+        manifest_file="{{ params.manifest_file }}",
+    )
+    available_languages = fetch_ocr_languages(documents, paths["destination"])
     results = process_document.partial(
-        run_path=batch["work"],
-        destination=batch["destination"],
-        available_languages=fetch_ocr_languages(documents, batch["destination"]),
+        run_path=paths["work"],
+        destination=paths["destination"],
+        available_languages=available_languages,
     ).expand(document=documents)
-    write_batch_report(batch["batch"], documents, results)
+    write_batch_report(batch=paths["batch"], documents=documents, results=results)
 
 
 create_pdfs()
