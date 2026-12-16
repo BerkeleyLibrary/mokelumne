@@ -6,8 +6,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypedDict, cast
 
-from airflow.sdk import LoopDecision, Param, TaskInstance, Variable, conf, dag, task, task_group
+from airflow.sdk import LoopDecision, Param, Variable, conf, dag, task, task_group
 from airflow.sdk.exceptions import AirflowFailException, AirflowSkipException
+from airflow.sdk.execution_time.loop import LoopContextAccessor
+from airflow.sdk.types import TaskInstance
 
 from mokelumne.plugins.static_files.helpers import static_files_run_dir
 from mokelumne.util import params, pdf_report, pdf_utils, storage
@@ -22,7 +24,13 @@ logger = logging.getLogger(__name__)
 sf_var = Variable.get("expose_pdf_creation_e2e_fixtures", default=False)
 SHOW_FIXTURES = str(sf_var).strip().lower() in {"true", "1", "t", "y", "yes"}
 VALID_PDF_VOLUMES = storage.get_assets_volumes(include_fixtures=SHOW_FIXTURES)
-MAX_BATCH_ITERATIONS = 10_000
+
+MAX_BATCH_ITERATIONS = int(
+    Variable.get("pdf_creation_max_batch_iterations", default=10_000)
+)
+MAX_BATCH_SIZE = int(
+    Variable.get("pdf_creation_max_batch_size", default=1_000)
+)
 
 
 class Manifest(TypedDict):
@@ -39,7 +47,7 @@ class BatchCursor(TypedDict):
     at_end: bool
 
 
-def manifest_complete(*, loop: Any) -> LoopDecision:
+def manifest_complete(*, loop: LoopContextAccessor) -> LoopDecision:
     """Stop the Task Loop when its completed batch reached the end of the manifest.
 
     :param Any loop: Airflow context for the current loop iteration.
@@ -135,6 +143,7 @@ def manifest_complete(*, loop: Any) -> LoopDecision:
             25,
             type="integer",
             minimum=1,
+            maximum=MAX_BATCH_SIZE,
             title="Documents per batch",
             description="Maximum number of documents to process in each loop iteration.",
         ),
@@ -171,26 +180,26 @@ def pdf_creation(): # pylint: disable=too-many-locals
     @task(multiple_outputs=False)
     def discover_documents(source: str, run_path: str, batch_size: int) -> Manifest:
         """Create or reuse the run's ordered manifest and validate the batch configuration."""
-        map_limit = conf.getint("core", "max_map_length")
-        if not 1 <= batch_size <= map_limit:
-            raise AirflowFailException(f"Documents per batch must be between 1 and {map_limit}.")
+        if not 1 <= batch_size <= MAX_BATCH_SIZE:
+            raise AirflowFailException(f"Documents per batch must be between 1 and {MAX_BATCH_SIZE:,}.")
 
         source_path = Path(source)
         manifest_path = Path(run_path) / "manifest.txt"
         if not storage.regular_file_exists(manifest_path):
             pdf_utils.validate_source_structure(source_path)
-            work_items = pdf_utils.discover_documents(source_path)
+            documents = pdf_utils.discover_documents(source_path)
             storage.write_directory_manifest(
-                manifest_path, source_path, (Path(item["source"]).name for item in work_items),
+                manifest_path, source_path, (Path(item["source"]).name for item in documents),
             )
-
-        documents, _, _ = storage.read_directory_manifest(manifest_path, source_path)
-        if len(documents) > batch_size * MAX_BATCH_ITERATIONS:
+        else:
+            documents, _, _ = storage.read_directory_manifest(manifest_path, source_path)
+        total_documents = len(documents)
+        if total_documents > batch_size * MAX_BATCH_ITERATIONS:
             raise AirflowFailException(
-                f"The manifest lists {len(documents):,} documents, which exceeds "
+                f"The manifest lists {total_documents:,} documents, which exceeds "
                 f"{MAX_BATCH_ITERATIONS:,} iterations at {batch_size:,} documents per batch."
             )
-        return {"path": str(manifest_path), "document_count": len(documents)}
+        return {"path": str(manifest_path), "document_count": total_documents}
 
     @task
     def fetch_ocr_languages(manifest: Manifest, source: str, destination: str) -> list[str]:
@@ -441,8 +450,8 @@ def pdf_creation(): # pylint: disable=too-many-locals
 
         @task
         def read_batch(
-            manifest: Manifest, source: str, batch_size: int, ti: TaskInstance | None = None,
-            *, loop: Any = None,
+            manifest: Manifest, source: str, batch_size: int, ti: TaskInstance,
+            *, loop: LoopContextAccessor,
         ) -> list[pdf_utils.DocumentWorkItem]:
             """Read enough entries to expand the mapped document group for this iteration."""
             offset = 0 if loop.index == 1 else loop.previous["next_offset"]
@@ -450,7 +459,6 @@ def pdf_creation(): # pylint: disable=too-many-locals
                 Path(manifest["path"]), Path(source), offset=offset, limit=batch_size,
             )
             cursor: BatchCursor = {"next_offset": next_offset, "at_end": at_end}
-            assert ti is not None
             ti.xcom_push(key="cursor", value=cursor)
             return [{"source": str(path), "output": f"{path.name}.pdf"} for path in paths]
 
@@ -485,15 +493,15 @@ def pdf_creation(): # pylint: disable=too-many-locals
         outcomes = {
             result["document"]["source"]: result for result in results if result is not None
         }
-        ordered_results = [
-            outcomes.get(str(document)) or {
+        ordered_results: list[pdf_report.JobResult] = [
+            cast(pdf_report.JobResult, outcomes.get(str(document)) or {
                 "job_id": None,
                 "status": pdf_utils.DocumentStatus.ERROR_PROCESSING,
                 "output_path": None,
                 "date_done": None,
                 "error": f"No processing status was recorded for {document.name}.",
                 "language": None,
-            }
+            })
             for document in documents
         ]
 
@@ -501,7 +509,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
             source=source,
             destination=destination,
             language=language,
-            results=cast(list[pdf_report.JobResult], ordered_results),
+            results=ordered_results,
         )
 
         output_dir = static_files_run_dir(dag_id, run_id)
@@ -515,7 +523,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
 
     @task
     def check_for_errors(failed_document_count: int) -> None:
-        """Fail the run after the HTML report has recorded any document errors."""
+        """Fail the run if summary generation has recorded any document errors."""
         if failed_document_count:
             raise AirflowFailException(
                 f"{failed_document_count:,} document(s) failed to publish. "
