@@ -42,6 +42,26 @@ def test_single_batch_topology() -> None:
     assert not CHILD.get_task("write_batch_report").do_xcom_push
 
 
+@pytest.mark.parametrize("task_id", [
+    "check_if_processed", "return_document_status", "submit_ocr_job", "await_job_completion",
+])
+@pytest.mark.parametrize("directory", ["991076070819706532", "991076070819706532_C123"])
+def test_document_map_index_renders_directory_as_string(task_id: str, directory: str) -> None:
+    """Keep numeric and alphanumeric source directory names as task labels.
+
+    :param str task_id: Mapped task within the document task group.
+    :param str directory: Source directory name and expected label.
+    """
+    operator = copy(CHILD.get_task(f"process_document.{task_id}"))
+    document = {"source": f"/srv/pa/main/{directory}", "output": f"{directory}.pdf"}
+    if "op_kwargs" in operator.template_fields:
+        operator.op_kwargs = {"document": document}
+    else:
+        operator.document = document
+
+    assert operator.render_template(operator.map_index_template, {"task": operator}) == directory
+
+
 @pytest.mark.parametrize("parent_run_id", ["manual__fixture", "123"])
 def test_three_document_handoff(
     tmp_path: Path,

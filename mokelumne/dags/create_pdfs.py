@@ -50,12 +50,12 @@ SUCCESSFUL_DOCUMENT_STATES = {
 RUN_ID_TEMPLATE = "{{ run_id | pprint }}"
 RUN_PARAMS_TEMPLATE = cast(dict[str, Any], "{{ params }}")
 
-# Labels mapped tasks by their document's containing directory name.
+# Keep directory labels as strings under native Jinja rendering.
 TASKFLOW_DOCUMENT_INDEX = (
-    "{{ task.op_kwargs['document']['source'].rstrip('/').rsplit('/', 1)[-1] }}"
+    "{{ task.op_kwargs['document']['source'].rstrip('/').rsplit('/', 1)[-1] | pprint }}"
 )
 HTTP_DOCUMENT_INDEX = (
-    "{{ task.document['source'].rstrip('/').rsplit('/', 1)[-1] }}"
+    "{{ task.document['source'].rstrip('/').rsplit('/', 1)[-1] | pprint }}"
 )
 
 
