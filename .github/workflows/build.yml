@@ -12,7 +12,7 @@ env:
 
 jobs:
   docker-build:
-    uses: BerkeleyLibrary/.github/.github/workflows/docker-build.yml@3.1.0
+    uses: BerkeleyLibrary/.github/.github/workflows/docker-build.yml@3.2.1
     with:
       image: ghcr.io/${{ github.repository }}
     secrets: inherit
@@ -30,13 +30,13 @@ jobs:
       docker-events: ${{ steps.artifacts.outputs.docker-events }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Docker Compose
-        uses: docker/setup-compose-action@v1
+        uses: docker/setup-compose-action@v2
 
       - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -91,7 +91,7 @@ jobs:
     needs:
       - docker-build
       - test
-    uses: BerkeleyLibrary/.github/.github/workflows/docker-push.yml@3.1.0
+    uses: BerkeleyLibrary/.github/.github/workflows/docker-push.yml@3.2.1
     with:
       image: ghcr.io/${{ github.repository }}
       build-image-arm64: ${{ needs.docker-build.outputs.image-arm64 }}
