@@ -8,6 +8,8 @@ from mokelumne.templates import render
 PUBLISHED = "PUBLISHED"
 PDF_ALREADY_EXISTS = "PDF_ALREADY_EXISTS"
 OCR_SUCCESS = "SUCCESS"
+UNKNOWN = "UNKNOWN"
+NOT_STARTED = "NOT_STARTED"
 
 class FinishedOcrJob(TypedDict):
     """Final status payload from the Quiabo job endpoint."""
@@ -21,12 +23,13 @@ class FinishedOcrJob(TypedDict):
 class JobResult(TypedDict):
     """One normalized row in the PDF creation report."""
 
-    job_id: str
+    job_id: str | None
     status: str
     output_path: str | None
     date_done: str | None
     error: str | None
     language: str | None
+    document: NotRequired[dict[str, str]]
 
 
 def render_results_html(
@@ -49,17 +52,22 @@ def render_results_html(
     :returns: The rendered HTML document.
     :rtype: str
     """
-    results = [job for job in results if job is not None]
-    published = [job for job in results if job["status"] == PUBLISHED]
-    skipped = [job for job in results if job["status"] == PDF_ALREADY_EXISTS]
-    failed = [job for job in results if job["status"] not in {PUBLISHED, PDF_ALREADY_EXISTS}]
+    jobs = [job for job in results if job is not None]
+    published = [job for job in jobs if job["status"] == PUBLISHED]
+    skipped = [job for job in jobs if job["status"] == PDF_ALREADY_EXISTS]
+    failed = [
+        job for job in jobs
+        if job["status"] not in {PUBLISHED, PDF_ALREADY_EXISTS, UNKNOWN, NOT_STARTED}
+    ]
     return render(
         "pdf_creation/results.html",
         source=source,
         destination=destination,
         language=language,
-        total=len(results),
+        total=len(jobs),
         published=published,
         skipped=skipped,
         failed=failed,
+        unknown=[job for job in jobs if job["status"] == UNKNOWN],
+        not_started=[job for job in jobs if job["status"] == NOT_STARTED],
     )

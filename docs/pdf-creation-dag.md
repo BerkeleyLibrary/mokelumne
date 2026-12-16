@@ -162,3 +162,47 @@ The `timeout_scaling_factor` parameter replaces the previously configurable `max
 **Option B - Docker Swarm OCR containers:** Use DockerSwarmOperator to spin up a temporary OCR service container for each document. The OCR image would contain Tesseract, language data, libvips, etc... Airflow/Swarm concurrency controls would then limit how many services run concurrently.
 
 Shared storage access: Regardless of which option we choose, the OCR process will need access to source files on /srv/pa and /srv/da and will need to write the completed PDF to the appropriate destination. Direct access to the mounted storage would avoid unnecessarily copying large image files between Airflow and the OCR process. We will need to determine how this storage is made available to dedicated workers, temporary Swarm containers, or the web service, including any node availability, permissions, and security considerations.
+
+## Batched PDF creation pilot
+
+`create_pdfs` is the Airflow 3.4.1 pilot for [AP-948](https://ucblib.atlassian.net/browse/AP-948).
+Use the same source, destination, language, and resolution settings as `pdf_creation`.
+The pilot starts paused. Unpause it for validation and use a separate destination directory
+when comparing with `pdf_creation`.
+
+The Dag saves the ordered discovery inventory and processing settings on shared scratch.
+Each iteration writes or reuses an ordered `manifest.txt` before mapping the document tasks.
+The default batch size is 100. The worker checks the requested size against both 100 and
+Airflow's effective `max_map_length`. Preflight accepts up to 10,000 documents and queued
+`create_pdfs` runs wait for the active run to finish.
+
+Look for batch numbers and gate decisions in the Dag's **Iterations** view and the combined
+HTML report in **Files**. A document failure is recorded in its batch report and later batches
+can continue. A manifest or batch report failure stops the loop, and the final report identifies
+unknown outcomes and batches that never started.
+
+OCR polling expires at the shorter of the scaled estimate and `max_total_poll_time`.
+The latter is expressed in seconds and defaults to 48 hours. Time is measured from the
+recorded submission, including time queued in Quiabo. Airflow task execution timeouts are
+separate from the OCR deadline.
+
+To rerun a batch, clear the relevant task instances with **Downstream** selected. Keep
+**Later iterations** selected when Airflow should run the remaining batches again. Clear the
+run report as well if it is outside the selected tasks. The stored inventory and manifests
+determine membership, and a known OCR submission is reused. A submission with uncertain
+outcome is left for operator reconciliation. Preserve its workspace while checking Quiabo.
+To resubmit documents after a confirmed OCR failure, start a new `create_pdfs` run with
+the same inputs and destination. It skips PDFs already present at the destination.
+
+`clean_up_create_pdfs` is a separate, manually triggered cleanup Dag. Start with a dry run.
+It honors the success-cleanup setting and the retention and lookback windows, checks that
+the PDF run is terminal, and keeps scratch when a Quiabo job is still running or its status
+cannot be confirmed. The run report is stored separately under the static-files volume.
+The cleanup Dag uses the same `airflow_api` connection as the legacy cleanup Dag.
+
+Keep `pdf_creation` as the production entry point through staging acceptance. Check
+one active iteration at a time, scheduler heartbeats, Grid responsiveness near the end of the
+run, and report totals for representative 100-document batches and an authorized
+10,000-document workload. If operations require a hard batch deadline that includes
+Airflow queue time, use the child-Dag design in
+[PR #131](https://github.com/BerkeleyLibrary/mokelumne/pull/131) as the fallback.

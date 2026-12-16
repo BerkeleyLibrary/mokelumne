@@ -14,18 +14,19 @@
     <dt>Requested OCR language</dt>
     <dd>{{ language or "automatic" }}</dd>
     <dt>Jobs</dt>
-    <dd>{{ total }} total: {{ published|length }} published, {{ skipped|length }} skipped, {{ failed|length }} failed</dd>
+    <dd>{{ total }} total: {{ published|length }} published, {{ skipped|length }} skipped, {{ failed|length }} failed{% if unknown or not_started %}, {{ unknown|length }} unknown, {{ not_started|length }} not started{% endif %}</dd>
   </dl>
 
   {% if failed %}
   <h2>Failed ({{ failed|length }})</h2>
   <table>
     <thead>
-      <tr><th>Job</th><th>Status</th><th>OCR Language</th><th>Completed At</th><th>Output</th><th>Error</th></tr>
+      <tr><th>Document</th><th>Job</th><th>Status</th><th>OCR Language</th><th>Completed At</th><th>Output</th><th>Error</th></tr>
     </thead>
     <tbody>
       {% for job in failed %}
       <tr>
+        <td>{{ job.document.source if job.document is defined else "" }}</td>
         <td>{{ job.job_id }}</td>
         <td>{{ job.status }}</td>
         <td>{{ job.language or "N/A" }}</td>
@@ -37,6 +38,20 @@
     </tbody>
   </table>
   {% endif %}
+
+  {% for title, jobs in [('Unknown outcomes', unknown), ('Not started', not_started)] %}
+  {% if jobs %}
+  <h2>{{ title }} ({{ jobs|length }})</h2>
+  <table>
+    <thead><tr><th>Document</th><th>Reason</th></tr></thead>
+    <tbody>
+      {% for job in jobs %}
+      <tr><td>{{ job.document.source }}</td><td>{{ job.error }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+  {% endfor %}
 
   {% if skipped %}
   <h2>Skipped ({{ skipped|length }})</h2>

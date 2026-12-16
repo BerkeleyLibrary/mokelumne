@@ -35,7 +35,7 @@ def get_api_session() -> tuple[str, requests.Session]:
     return base_url, session
 
 
-def find_cleanup_runs(cutoff: datetime, lookback: datetime) -> list[str]:
+def find_cleanup_runs(cutoff: datetime, lookback: datetime, dag_id: str = "pdf_creation") -> list[str]:
     """Find completed PDF creation runs eligible for cleanup via the API."""
     base_url, session = get_api_session()
 
@@ -56,7 +56,7 @@ def find_cleanup_runs(cutoff: datetime, lookback: datetime) -> list[str]:
                 params["cursor"] = cursor
 
             response = session.get(
-                f"{base_url}/api/v2/dags/pdf_creation/dagRuns",
+                f"{base_url}/api/v2/dags/{dag_id}/dagRuns",
                 params=params,
                 timeout=30,
             )

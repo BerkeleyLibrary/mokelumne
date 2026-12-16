@@ -86,10 +86,10 @@ def normalize_results(results: dict | Iterable[dict] | None) -> list[dict]:
     return [results] if isinstance(results, dict) else list(results or [])
 
 
-def validate_source_structure(source_path: Path) -> None:
+def validate_source_structure(source_path: Path, *, reject_symlinks: bool = False) -> None:
     """Validate the source directory structure for PDF creation."""
 
-    source_entries = list(source_path.iterdir())
+    source_entries = list(_directory_entries(source_path, reject_symlinks))
 
     root_images = [
         path
@@ -109,14 +109,14 @@ def validate_source_structure(source_path: Path) -> None:
 
     # Thou shalt not have nested subdirectories!!
     for document_dir in document_dirs:
-        nested_image_dirs = _directories_with_images(document_dir)
+        nested_image_dirs = _directories_with_images(document_dir, reject_symlinks=reject_symlinks)
 
         if nested_image_dirs:
             raise ValueError(
                 f"Document directory contains nested TIFF/JPEG directories: {document_dir}"
             )
 
-    valid_document_dirs = _directories_with_images(source_path)
+    valid_document_dirs = _directories_with_images(source_path, reject_symlinks=reject_symlinks)
 
     # Thou shalt contain at least one subdirectory with TIFFs or JPEGs!!!
     if not valid_document_dirs:
@@ -158,11 +158,13 @@ def publish_pdf(pdf_path: Path, destination_path: Path) -> Path:
     return published_path
 
 
-def discover_documents(source_path: Path) -> list[DocumentWorkItem]:
+def discover_documents(
+    source_path: Path, *, reject_symlinks: bool = False,
+) -> list[DocumentWorkItem]:
     """Build work items for document subdirectories in the source directory."""
 
     # TODO: Consider natural sorting if document directory names require it.
-    document_dirs = sorted(_directories_with_images(source_path))
+    document_dirs = sorted(_directories_with_images(source_path, reject_symlinks=reject_symlinks))
 
     work_items = [
         {
@@ -175,18 +177,26 @@ def discover_documents(source_path: Path) -> list[DocumentWorkItem]:
     return work_items
 
 
-def _directories_with_images(source_path: Path) -> list[Path]:
+def _directory_entries(directory: Path, reject_symlinks: bool) -> Iterable[Path]:
+    """Iterate entries and optionally reject symlinks before inspecting them."""
+    for entry in directory.iterdir():
+        if reject_symlinks and entry.is_symlink():
+            raise ValueError("Unexpected symlink in the PDF source.")
+        yield entry
+
+
+def _directories_with_images(source_path: Path, *, reject_symlinks: bool = False) -> list[Path]:
     """Return immediate subdirectories containing TIFF/JPEG images."""
 
     return [
         path
-        for path in source_path.iterdir()
+        for path in _directory_entries(source_path, reject_symlinks)
         if (
             path.is_dir()
             and any(
                 child.is_file()
                 and child.suffix.lower() in IMAGE_EXTENSIONS
-                for child in path.iterdir()
+                for child in _directory_entries(path, reject_symlinks)
             )
         )
     ]
@@ -412,6 +422,15 @@ class SubmitOcrJobOperator(HttpOperator):
         )
 
         self.request_kwargs["json"] = payload
+        return self._submit(context)
+
+    def _submit(self, context: Context) -> dict[str, Any]:
+        """Perform the HTTP submission and calculate the processing estimate.
+
+        :param Context context: Airflow task execution context.
+        :returns: The accepted job and its estimated processing time.
+        :rtype: dict[str, Any]
+        """
         submitted_at = datetime.now(timezone.utc)
         job = cast(dict[str, Any], super().execute(context))
 
