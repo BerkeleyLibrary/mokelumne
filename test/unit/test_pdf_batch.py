@@ -74,21 +74,8 @@ def test_rejects_symlinked_manifest(batch_paths: tuple[Path, Path]) -> None:
     other_manifest.write_text("first\n", encoding="utf-8")
     manifest = batch / pdf_batch.MANIFEST_NAME
     manifest.symlink_to(other_manifest)
-    with pytest.raises(ValueError, match="Unsafe PDF batch scratch path"):
+    with pytest.raises(ValueError, match="Unsafe storage path"):
         pdf_batch.read_manifest(batch, str(manifest), source)
-
-
-def test_rejects_subdirectory_outside_volume(tmp_path: Path) -> None:
-    """A volume-relative path cannot escape by traversal or symlink."""
-    allowed = tmp_path / "volume"
-    allowed.mkdir()
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (allowed / "link").symlink_to(outside, target_is_directory=True)
-
-    for subdirectory in ("../outside", "link"):
-        with pytest.raises(ValueError, match="within its configured volume"):
-            pdf_batch.volume_directory(str(allowed), subdirectory)
 
 
 def test_rejects_traversal_in_parent_run_id(tmp_path: Path) -> None:

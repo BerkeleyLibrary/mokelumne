@@ -19,6 +19,7 @@ from airflow.sdk.exceptions import AirflowFailException, AirflowSkipException
 from airflow.sdk.types import TaskInstance
 
 from mokelumne.util import pdf_batch, pdf_utils, storage
+from mokelumne.util.file_transfer import build_volume_path
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +46,7 @@ SUCCESSFUL_DOCUMENT_STATES = {
     pdf_utils.DocumentStatus.PUBLISHED,
     pdf_utils.DocumentStatus.PDF_ALREADY_EXISTS,
 }
-# Native rendering otherwise interprets a numeric run ID as an integer.
+# Preserve digit-only custom run IDs as strings under native Jinja rendering.
 RUN_ID_TEMPLATE = "{{ run_id | pprint }}"
 RUN_PARAMS_TEMPLATE = cast(dict[str, Any], "{{ params }}")
 
@@ -90,14 +91,18 @@ def create_pdfs() -> None:
         :rtype: dict[str, Any]
         """
         processing = {key: run_params[key] for key in PROCESSING_PARAMS}
-        source = pdf_batch.volume_directory(
-            processing["source_volume"], processing["source_subdirectory"],
+        source = storage.validate_path(
+            build_volume_path(processing["source_volume"], processing["source_subdirectory"], resolve=True),
+            kind="source",
         )
-        pdf_batch.volume_directory(
-            processing["destination_volume"], processing["destination_subdirectory"],
+        storage.validate_path(
+            build_volume_path(
+                processing["destination_volume"], processing["destination_subdirectory"], resolve=True,
+            ),
+            kind="destination",
         )
         batch = pdf_batch.batch_directory(Variable.get("pdf_creation_scratch_base"), parent_run_id)
-        manifest = pdf_batch.checked_scratch_path(batch / pdf_batch.MANIFEST_NAME)
+        manifest = storage.validate_canonical_path(batch / pdf_batch.MANIFEST_NAME)
         if not manifest.is_file():
             pdf_utils.validate_source_structure(source)
             documents = pdf_utils.discover_documents(source)
@@ -115,7 +120,7 @@ def create_pdfs() -> None:
         batch = pdf_batch.batch_directory(
             Variable.get("pdf_creation_scratch_base"), parent_run_id,
         )
-        report = pdf_batch.checked_scratch_path(batch / pdf_batch.REPORT_NAME)
+        report = storage.validate_canonical_path(batch / pdf_batch.REPORT_NAME)
         results = json.loads(report.read_text(encoding="utf-8"))
         if not isinstance(results, list) or not results:
             raise AirflowFailException("The PDF batch report is empty or invalid.")
@@ -366,13 +371,17 @@ def process_pdf_batch() -> None:
         )
         if child_run_id != batch.name:
             raise AirflowFailException("This child run ID does not match its PDF batch.")
-        source = pdf_batch.volume_directory(
-            run_params["source_volume"], run_params["source_subdirectory"],
+        source = storage.validate_path(
+            build_volume_path(run_params["source_volume"], run_params["source_subdirectory"], resolve=True),
+            kind="source",
         )
-        destination = pdf_batch.volume_directory(
-            run_params["destination_volume"], run_params["destination_subdirectory"],
+        destination = storage.validate_path(
+            build_volume_path(
+                run_params["destination_volume"], run_params["destination_subdirectory"], resolve=True,
+            ),
+            kind="destination",
         )
-        workspace = pdf_batch.checked_scratch_path(batch / "work")
+        workspace = storage.validate_canonical_path(batch / "work")
         return {
             "source": str(source),
             "destination": str(destination),

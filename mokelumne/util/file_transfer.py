@@ -47,8 +47,17 @@ def _log_file_transfer(file_path: Path, started_at: float) -> None:
 def build_volume_path(
     volume: str,
     subdirectory: str,
+    *,
+    resolve: bool = False,
 ) -> Path:
-    """Build a path from a volume and relative subdirectory."""
+    """Build a path contained within a volume, allowing a missing subdirectory.
+
+    :param str volume: Root directory for the subdirectory.
+    :param str subdirectory: Relative path within the volume.
+    :param bool resolve: Return the resolved path instead of the joined path.
+    :returns: A path within the volume.
+    :rtype: Path
+    """
 
     if subdirectory == "":
         raise ValueError(f"Subdirectory is required")
@@ -58,7 +67,16 @@ def build_volume_path(
     if subdirectory_path.is_absolute():
         raise ValueError(f"Subdirectory must be relative: {subdirectory}")
 
-    return Path(volume) / subdirectory_path
+    if ".." in subdirectory_path.parts:
+        raise ValueError(f"Subdirectory cannot contain '..': {subdirectory}")
+
+    volume_path = Path(volume)
+    path = volume_path / subdirectory_path
+    resolved_path = path.resolve()
+    if not resolved_path.is_relative_to(volume_path.resolve()):
+        raise ValueError(f"Subdirectory must stay within its configured volume: {subdirectory}")
+
+    return resolved_path if resolve else path
 
 
 def sha256_for_file(path: Path) -> str:
