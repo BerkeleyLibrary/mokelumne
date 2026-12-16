@@ -1,14 +1,23 @@
-# Upper bounds derived from the base Airflow image (apache/airflow:3.3.2).
+# Compatibility constraints derived from the base Airflow image (apache/airflow:3.4.1).
 # Regenerate when bumping AIRFLOW_VERSION:
 #   docker run --rm --entrypoint python apache/airflow:<version> -m pip freeze
 # then update bounds here to match.
-apache-airflow-providers-common-compat >= 1.19.0
-botocore == 1.43.75
-click >= 8.5.0
+aiohttp >= 3.14.5, < 4
+apache-airflow == 3.4.1
+apache-airflow-providers-common-compat >= 1.23.1
+boto3 >= 1.43.31
+botocore == 1.43.117
+certifi >= 2026.10.18
+click >= 8.5.1
 cryptography >= 49, < 51
-fsspec == 2026.7.0
+fsspec == 2026.9.0
 flask-appbuilder == 5.2.2
-grpcio >= 1.83.1
-importlib-metadata < 9
-opentelemetry-sdk == 1.44.0
-starlette >= 1.6.0
+grpcio == 1.86.0
+importlib-metadata == 10.2.0
+opentelemetry-sdk == 1.46.1
+packaging >= 26.3
+protobuf >= 6.33.6, < 6.34; python_version < "3.14"
+pydantic >= 2.14.2
+starlette >= 1.10.0
+typing-extensions >= 4.16.0
+urllib3 >= 2.8.0, < 3
