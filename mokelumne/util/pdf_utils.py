@@ -406,10 +406,13 @@ class SubmitOcrJobOperator(HttpOperator):
         missing = sorted(set(requested).difference(self.available_languages))
         if missing:
             raise AirflowException(f"OCR languages unavailable in Quiabo: {', '.join(missing)}")
-        payload["correlation_id"] = observability.task_instance_correlation_id(
+        correlation_id = observability.task_instance_correlation_id(
             ti=context["ti"],
             instance_name=conf.get("api", "instance_name", fallback="mokelumne"),
         )
+        if (loop := context.get("loop")) is not None:
+            correlation_id = f"{correlation_id}/iteration-{loop.index}"
+        payload["correlation_id"] = correlation_id
 
         self.request_kwargs["json"] = payload
         submitted_at = datetime.now(timezone.utc)
