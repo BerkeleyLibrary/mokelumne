@@ -91,6 +91,32 @@ class TestFileTransfer:
                 "/aerial/ucb",
             )
 
+    def test_build_volume_path_rejects_parent_traversal(self, tmp_path: Path) -> None:
+        """Reject parent traversal even if it ends within the volume."""
+        with pytest.raises(ValueError, match="Subdirectory cannot contain"):
+            file_transfer.build_volume_path(str(tmp_path), "nested/../output")
+
+    def test_build_volume_path_rejects_symlink_outside_volume(self, tmp_path: Path) -> None:
+        """Reject a symlink that redirects the path outside the volume."""
+        volume = tmp_path / "volume"
+        volume.mkdir()
+        (volume / "elsewhere").symlink_to(tmp_path, target_is_directory=True)
+
+        with pytest.raises(ValueError, match="within its configured volume"):
+            file_transfer.build_volume_path(str(volume), "elsewhere/output")
+
+    def test_build_volume_path_can_resolve_within_volume(self, tmp_path: Path) -> None:
+        """Support both joined and resolved paths to an output yet to be created."""
+        target = tmp_path / "target"
+        target.mkdir()
+        link = tmp_path / "link"
+        link.symlink_to(target, target_is_directory=True)
+
+        assert file_transfer.build_volume_path(str(tmp_path), "link/output") == link / "output"
+        assert file_transfer.build_volume_path(str(tmp_path), "link/output", resolve=True) == (
+            target.resolve() / "output"
+        )
+
     def test_build_manifest_empty_directory(self, tmp_path: Path):
         """Ensure that build_manifest returns an empty list for an empty directory."""
         result = file_transfer.build_file_manifest(tmp_path)

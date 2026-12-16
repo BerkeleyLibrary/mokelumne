@@ -74,6 +74,28 @@ def validate_path(path: str | Path, kind: str | None = None) -> Path:
     return path
 
 
+def is_path_component(name: str) -> bool:
+    """Check whether a name is a single directory or file name.
+
+    :param str name: The name to check.
+    :returns: Whether the name can be used as a single path component.
+    :rtype: bool
+    """
+    return name not in {"", ".", ".."} and Path(name).name == name
+
+
+def validate_canonical_path(path: Path) -> Path:
+    """Require an absolute path that matches its resolved form.
+
+    :param Path path: The expected path, which may be missing.
+    :returns: The validated path.
+    :rtype: Path
+    """
+    if path.resolve() != path:
+        raise ValueError(f"Unsafe storage path: {path}")
+    return path
+
+
 def get_assets_volumes(include_fixtures: bool = False) -> List[str]:
     """
     Get a list of "assets" volumes (like DA and PA) for use as Dag Params.
