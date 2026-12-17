@@ -105,11 +105,19 @@ class TestPDFCreationDag:
         assert "prepare_run_directory" in DAG.get_task("discover_documents").upstream_task_ids
         assert "validate_inputs" in DAG.get_task("prepare_run_directory").upstream_task_ids
 
-    def test_document_status_waits_for_publication_even_after_failure(self):
-        """Collect each document's status after its processing tasks finish."""
+    def test_document_status_waits_until_processing_is_terminal(self):
+        """Wait through retries before collecting status, while allowing skipped documents."""
+        completion = DAG.get_task("process_document.wait_for_document_completion")
+        assert completion.trigger_rule == "none_failed"
+        assert {
+            "process_document.determine_language",
+            "process_document.prepare_images",
+            "process_document.publish_pdf",
+        } <= completion.upstream_task_ids
+        assert "read_batch" in completion.upstream_task_ids
         status = DAG.get_task("process_document.return_document_status")
         assert status.trigger_rule == "all_done"
-        assert "process_document.publish_pdf" in status.upstream_task_ids
+        assert completion.task_id in status.upstream_task_ids
 
     def test_prepare_run_directory(self, monkeypatch, tmp_path):
         """Create and return the scratch directory for the supplied run ID."""
@@ -329,8 +337,8 @@ class TestPDFCreationDag:
         document_results = [
             {
                 "document": {"source": "/src/b", "output": "b.pdf"},
-                "job_id": None, "status": "PROCESSING_FAILED", "output_path": None,
-                "date_done": None, "error": "boom",
+                "job_id": "job-2", "status": "PROCESSING_FAILED",
+                "output_path": None, "date_done": None, "error": "boom",
                 "language": None,
             },
             {
@@ -347,7 +355,12 @@ class TestPDFCreationDag:
         ]
 
         failures = generate_summary(
-            document_results, manifest={"path": str(manifest), "document_count": 4},
+            document_results,
+            submitted_jobs={
+                "document": {"source": "/src/d"},
+                "job_id": "job-4",
+            },
+            manifest={"path": str(manifest), "document_count": 4},
             source="/src", destination="/dest", language="eng", dag_id="pdf_creation", run_id="run-1",
         )
 
@@ -355,7 +368,9 @@ class TestPDFCreationDag:
         assert failures == 2
         assert "4 total: 1 published, 1 skipped, 2 failed" in html
         assert "boom" in html
-        assert "No processing status was recorded for d." in html
+        assert "/src/d" in html
+        assert "job-4" in html
+        assert "Processing failed without a final status" in html
 
 
 def test_map_index_uses_document_directory_name() -> None:

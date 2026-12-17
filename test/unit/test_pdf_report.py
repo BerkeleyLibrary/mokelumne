@@ -96,6 +96,7 @@ class TestRenderResultsHtml:
         """Show the resolved language when available for failed documents."""
         failed = {
             **published("job-1", language="spa"),
+            "document": {"source": "/src/failed-document", "output": "failed.pdf"},
             "status": "OCR_JOB_FAILED",
             "error": "OCR failed",
         }
@@ -108,8 +109,9 @@ class TestRenderResultsHtml:
 
         html = "".join(self.render([failed, unknown]).split())
 
+        assert "<td>/src/failed-document</td><td>job-1</td>" in html
         assert "<td>job-1</td><td>OCR_JOB_FAILED</td><td>spa</td>" in html
-        assert "<td>job-2</td><td>PROCESSING_FAILED</td><td>N/A</td>" in html
+        assert "<td>N/A</td><td>job-2</td><td>PROCESSING_FAILED</td><td>N/A</td>" in html
 
     def test_skipped_document_language(self):
         """Show N/A when OCR language was not determined for a skipped document."""

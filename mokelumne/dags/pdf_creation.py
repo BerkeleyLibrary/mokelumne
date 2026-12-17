@@ -365,21 +365,21 @@ def pdf_creation(): # pylint: disable=too-many-locals
             )
             return document
 
+        @task(map_index_template=TASKFLOW_DOCUMENT_INDEX, trigger_rule="none_failed")
+        def wait_for_document_completion(
+            document: pdf_utils.DocumentWorkItem,
+        ) -> None:
+            """Wait until document tasks succeed, skip, or exhaust their retries."""
+            logger.debug("Document processing completed for %s", document["source"])
+
         @task(map_index_template=TASKFLOW_DOCUMENT_INDEX, trigger_rule="all_done")
         def return_document_status(
             document: pdf_utils.DocumentWorkItem,
             ti: TaskInstance
-        ) -> dict:
-            """Return a standardized pdf_utils.DocumentStatus summary for the doc
-            Handles skips, exceptions, and success-cases."""
+        ) -> dict | None:
+            """Return a recorded status, leaving failures for run-level reconciliation."""
 
             group_id = ti.task_id.rsplit(".", 1)[0]
-            language = ti.xcom_pull(
-                task_ids=f"{group_id}.determine_language",
-                key="return_value",
-                map_indexes=ti.map_index,
-            )
-
             for task_id in (
                 "publish_pdf",
                 "validate_pdf",
@@ -392,17 +392,14 @@ def pdf_creation(): # pylint: disable=too-many-locals
                     map_indexes=ti.map_index,
                 )
                 if status is not None:
-                    return status | {"language": language}
+                    language = ti.xcom_pull(
+                        task_ids=f"{group_id}.determine_language",
+                        key="return_value",
+                        map_indexes=ti.map_index,
+                    )
+                    return status | {"document": document, "language": language}
 
-            return {
-                "document": document,
-                "job_id": None,
-                "status": pdf_utils.DocumentStatus.ERROR_PROCESSING,
-                "output_path": None,
-                "date_done": datetime.now(timezone.utc).isoformat(),
-                "error": "Processing ended without a recorded status; see task logs.",
-                "language": language,
-            }
+            return None
 
         processed_check = check_if_processed(
             document=document,
@@ -440,7 +437,9 @@ def pdf_creation(): # pylint: disable=too-many-locals
         )
         document_status = return_document_status(document=document)
 
-        [language, file_list, published_doc] >> document_status
+        processing_complete = wait_for_document_completion(document=document)
+        [language, file_list, published_doc] >> processing_complete
+        processing_complete >> document_status
 
         return document_status
 
@@ -480,8 +479,9 @@ def pdf_creation(): # pylint: disable=too-many-locals
 
     @task
     def generate_summary(  # pylint: disable=too-many-arguments
-        results: Iterable[dict | None],
+        results: dict | Iterable[dict | None] | None,
         *,
+        submitted_jobs: dict | Iterable[dict | None] | None,
         manifest: Manifest,
         source: str,
         destination: str,
@@ -493,16 +493,30 @@ def pdf_creation(): # pylint: disable=too-many-locals
         documents, _, _ = storage.read_directory_manifest(Path(manifest["path"]), Path(source))
         if len(documents) != manifest["document_count"]:
             raise AirflowFailException("The document manifest changed during the run.")
+        submitted_jobs_by_source = {
+            job["document"]["source"]: job
+            for job in pdf_utils.normalize_results(submitted_jobs)
+            if job is not None and "document" in job
+        }
         outcomes = {
-            result["document"]["source"]: result for result in results if result is not None
+            result["document"]["source"]: result
+            for result in pdf_utils.normalize_results(results)
+            if result is not None
         }
         ordered_results: list[pdf_report.JobResult] = [
             cast(pdf_report.JobResult, outcomes.get(str(document)) or {
-                "job_id": None,
+                "document": {
+                    "source": str(document),
+                    "output": f"{document.name}.pdf",
+                },
+                "job_id": submitted_jobs_by_source.get(str(document), {}).get("job_id"),
                 "status": pdf_utils.DocumentStatus.ERROR_PROCESSING,
                 "output_path": None,
                 "date_done": None,
-                "error": f"No processing status was recorded for {document.name}.",
+                "error": (
+                    "Processing failed without a final status; "
+                    "see the failed task logs for details."
+                ),
                 "language": None,
             })
             for document in documents
@@ -571,6 +585,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
 
     failures = generate_summary(
         results=batches["process_document"]["return_document_status"].output,
+        submitted_jobs=batches["process_document"]["submit_ocr_job"].output,
         manifest=manifest,
         source=source_path,
         destination=destination_path,
