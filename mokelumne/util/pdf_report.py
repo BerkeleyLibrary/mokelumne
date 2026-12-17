@@ -18,6 +18,14 @@ class FinishedOcrJob(TypedDict):
     date_done: NotRequired[str | None]
 
 
+class FailureDetail(TypedDict):
+    """Exception details and Airflow log link for a failed processing task."""
+
+    task_id: str
+    exception: str
+    log_url: str
+
+
 class JobResult(TypedDict):
     """One normalized row in the PDF creation report."""
 
@@ -28,6 +36,7 @@ class JobResult(TypedDict):
     date_done: str | None
     error: str | None
     language: str | None
+    failure_details: NotRequired[list[FailureDetail]]
 
 
 def render_results_html(

@@ -21,7 +21,7 @@
   <h2>Failed ({{ failed|length }})</h2>
   <table>
     <thead>
-      <tr><th>Document</th><th>Job ID</th><th>Status</th><th>OCR Language</th><th>Completed At</th><th>Output</th><th>Error</th></tr>
+      <tr><th>Document</th><th>Job ID</th><th>Status</th><th>OCR Language</th><th>Completed At</th><th>Output</th><th>Error and task logs</th></tr>
     </thead>
     <tbody>
       {% for job in failed %}
@@ -32,7 +32,12 @@
         <td>{{ job.language or "N/A" }}</td>
         <td>{{ job.date_done }}</td>
         <td>{{ job.output_path or "" }}</td>
-        <td>{{ job.error or "" }}</td>
+        <td>
+          {{ job.error or "" }}
+          {% for detail in job.get("failure_details", []) %}
+          <div>{{ detail.task_id }}: {{ detail.exception }} <a href="{{ detail.log_url }}">Airflow task log</a></div>
+          {% endfor %}
+        </td>
       </tr>
       {% endfor %}
     </tbody>

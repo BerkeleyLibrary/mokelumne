@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypedDict, cast
 
-from airflow.sdk import LoopDecision, Param, Variable, conf, dag, task, task_group
+from airflow.sdk import Context, LoopDecision, Param, Variable, conf, dag, task, task_group
 from airflow.sdk.exceptions import AirflowFailException, AirflowSkipException
 from airflow.sdk.execution_time.loop import LoopContextAccessor
 from airflow.sdk.types import TaskInstance
@@ -20,6 +20,18 @@ from mokelumne.util.pdf_creation_cleanup_utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+DOCUMENT_PROCESSING_TASK_IDS = (
+    "check_if_processed",
+    "prepare_workspace",
+    "determine_language",
+    "prepare_images",
+    "submit_ocr_job",
+    "await_job_completion",
+    "check_job_status",
+    "validate_pdf",
+    "publish_pdf",
+)
 
 sf_var = Variable.get("expose_pdf_creation_e2e_fixtures", default=False)
 SHOW_FIXTURES = str(sf_var).strip().lower() in {"true", "1", "t", "y", "yes"}
@@ -45,6 +57,51 @@ class BatchCursor(TypedDict):
 
     next_offset: int
     at_end: bool
+
+
+def record_document_failure(context: Context) -> None:
+    """Save concise failure details and the failed task's Airflow log URL.
+
+    :param context: Airflow task callback context.
+    :type context: Context
+    """
+    ti = context["ti"]
+    exception = context["exception"]
+    exception_text = f"{type(exception).__name__}: {' '.join(str(exception).split())}"
+    if len(exception_text) > 500:
+        exception_text = f"{exception_text[:497]}..."
+
+    failure_detail: pdf_report.FailureDetail = {
+        "task_id": ti.task_id,
+        "exception": exception_text,
+        "log_url": ti.log_url,
+    }
+    ti.xcom_push(key="failure_details", value=failure_detail)
+
+
+def _pull_document_failure_details(
+    ti: TaskInstance,
+    group_id: str,
+) -> list[pdf_report.FailureDetail]:
+    """Retrieve saved failure details for every processing task of this document.
+
+    :param ti: The status collector's task instance.
+    :type ti: TaskInstance
+    :param group_id: The mapped document task-group ID.
+    :type group_id: str
+    :returns: Captured exception details and task log links.
+    :rtype: list[pdf_report.FailureDetail]
+    """
+    details: list[pdf_report.FailureDetail] = []
+    for task_id in DOCUMENT_PROCESSING_TASK_IDS:
+        detail = ti.xcom_pull(
+            task_ids=f"{group_id}.{task_id}",
+            key="failure_details",
+            map_indexes=ti.map_index,
+        )
+        if detail is not None:
+            details.append(cast(pdf_report.FailureDetail, detail))
+    return details
 
 
 def manifest_complete(*, loop: LoopContextAccessor) -> LoopDecision:
@@ -213,7 +270,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
             return []
         return pdf_utils.get_ocr_languages()
 
-    @task_group
+    @task_group(default_args={"on_failure_callback": record_document_failure})
     def process_document(
         document: pdf_utils.DocumentWorkItem, run_path: str, destination: str,
         available_languages: list[str],
@@ -392,14 +449,42 @@ def pdf_creation(): # pylint: disable=too-many-locals
                     map_indexes=ti.map_index,
                 )
                 if status is not None:
+                    failure_details = _pull_document_failure_details(ti, group_id)
                     language = ti.xcom_pull(
                         task_ids=f"{group_id}.determine_language",
                         key="return_value",
                         map_indexes=ti.map_index,
                     )
-                    return status | {"document": document, "language": language}
+                    return status | {
+                        "document": document,
+                        "language": language,
+                        "failure_details": failure_details,
+                    }
 
-            return None
+            failure_details = _pull_document_failure_details(ti, group_id)
+            if not failure_details:
+                return None
+
+            submitted_job = ti.xcom_pull(
+                task_ids=f"{group_id}.submit_ocr_job",
+                key="return_value",
+                map_indexes=ti.map_index,
+            )
+            language = ti.xcom_pull(
+                task_ids=f"{group_id}.determine_language",
+                key="return_value",
+                map_indexes=ti.map_index,
+            )
+            return {
+                "document": document,
+                "job_id": submitted_job.get("job_id") if submitted_job else None,
+                "status": pdf_utils.DocumentStatus.ERROR_PROCESSING,
+                "output_path": None,
+                "date_done": None,
+                "error": "One or more processing tasks failed; see failure details.",
+                "language": language,
+                "failure_details": failure_details,
+            }
 
         processed_check = check_if_processed(
             document=document,

@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 from airflow.sdk.exceptions import AirflowFailException, AirflowSkipException
 
+from mokelumne.dags.pdf_creation import DOCUMENT_PROCESSING_TASK_IDS, record_document_failure
 from test.util.dag_helper import get_dag
 
 
@@ -118,6 +119,39 @@ class TestPDFCreationDag:
         status = DAG.get_task("process_document.return_document_status")
         assert status.trigger_rule == "all_done"
         assert completion.task_id in status.upstream_task_ids
+
+    def test_processing_tasks_capture_failure_details(self):
+        """Attach the failure callback to every mapped document-processing task."""
+        for task_id in DOCUMENT_PROCESSING_TASK_IDS:
+            callbacks = DAG.get_task(
+                f"process_document.{task_id}"
+            ).on_failure_callback
+            assert callbacks
+            assert any(
+                callback.__name__ == record_document_failure.__name__
+                for callback in callbacks
+            )
+
+    def test_record_document_failure_saves_exception_and_log_url(self):
+        """Save concise exception details and the failed task's Airflow log URL."""
+        ti = Mock(
+            task_id="process_document.await_job_completion",
+            log_url="https://airflow.example/task-log",
+        )
+
+        record_document_failure({
+            "ti": ti,
+            "exception": TimeoutError("sensor\n timed out"),
+        })
+
+        ti.xcom_push.assert_called_once_with(
+            key="failure_details",
+            value={
+                "task_id": "process_document.await_job_completion",
+                "exception": "TimeoutError: sensor timed out",
+                "log_url": "https://airflow.example/task-log",
+            },
+        )
 
     def test_prepare_run_directory(self, monkeypatch, tmp_path):
         """Create and return the scratch directory for the supplied run ID."""
