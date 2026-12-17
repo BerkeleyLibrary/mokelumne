@@ -181,7 +181,18 @@ def manifest_complete(*, loop: LoopContextAccessor) -> LoopDecision:
             title="Timeout scaling factor",
             description=(
                 "Multiplier applied to the estimated OCR processing time "
-                "to determine how long to wait for a job to complete."
+                "before adding the queue-wait budget."
+            ),
+        ),
+        "queue_wait_budget_seconds": params.configurable_param(
+            "pdf_creation_queue_wait_budget_seconds_",
+            default=pdf_utils.DEFAULT_OCR_QUEUE_WAIT_BUDGET_SECONDS,
+            type="integer",
+            minimum=0,
+            title="Queue wait budget (seconds)",
+            description=(
+                "Additional time added to the scaled OCR processing estimate "
+                "to allow for Quiabo queue wait."
             ),
         ),
         "max_resolution": params.configurable_param(
@@ -512,6 +523,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
             document=document,
             job=submitted_job.output,
             timeout_scaling_factor="{{ params.timeout_scaling_factor }}",
+            queue_wait_budget_seconds="{{ params.queue_wait_budget_seconds }}",
         )
         successful_job = check_job_status(document=document, job=completed_job.output)
         validated_job = validate_pdf(document=document, job=successful_job)
