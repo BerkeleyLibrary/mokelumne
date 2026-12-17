@@ -10,6 +10,7 @@ import pytest
 import pyvips
 from airflow.sdk.exceptions import AirflowException, AirflowSkipException
 
+from mokelumne.dags.pdf_creation import DOCUMENT_PROCESSING_TASK_IDS
 from mokelumne.util.pdf_utils import OcrJobSensor, SubmitOcrJobOperator
 from test.conftest import mock_ti
 from test.util.dag_helper import get_dag
@@ -208,18 +209,21 @@ def test_return_document_status_recovers_status_and_language(
         "check_job_status",
         "check_if_processed",
     )
+    failure_task_ids = DOCUMENT_PROCESSING_TASK_IDS
 
     ti.xcom_pull.side_effect = [
         *(
             recorded_status if task_id == status_task else None
             for task_id in task_ids[:task_ids.index(status_task) + 1]
         ),
+        *([None] * len(failure_task_ids)),
         language,
     ]
 
     assert task_function("return_document_status")(document, ti) == {
         **recorded_status,
         "language": language,
+        "failure_details": [],
     }
 
     assert ti.xcom_pull.call_args_list == [
@@ -230,6 +234,14 @@ def test_return_document_status_recovers_status_and_language(
                 map_indexes=2,
             )
             for task_id in task_ids[:task_ids.index(status_task) + 1]
+        ),
+        *(
+            call(
+                task_ids=f"process_document.{task_id}",
+                key="failure_details",
+                map_indexes=2,
+            )
+            for task_id in failure_task_ids
         ),
         call(
             task_ids="process_document.determine_language",
@@ -248,6 +260,73 @@ def test_return_document_status_without_recorded_status() -> None:
     result = task_function("return_document_status")(document, ti)
 
     assert result is None
+
+
+def test_return_document_status_includes_failure_details() -> None:
+    """Reconcile a missing status with the task exception and log link."""
+    document = {"source": "/source/document", "output": "document.pdf"}
+    failure_detail = {
+        "task_id": "process_document.await_job_completion",
+        "exception": "AirflowSensorTimeout: Sensor timed out",
+        "log_url": "https://airflow.example/task-log",
+    }
+    ti = Mock(map_index=2, task_id="process_document.return_document_status")
+
+    def xcom_pull(*, task_ids, key, map_indexes):
+        if key == "failure_details" and task_ids == "process_document.await_job_completion":
+            return failure_detail
+        if key == "return_value" and task_ids == "process_document.submit_ocr_job":
+            return {"job_id": "job-123"}
+        if key == "return_value" and task_ids == "process_document.determine_language":
+            return "eng"
+        return None
+
+    ti.xcom_pull.side_effect = xcom_pull
+
+    assert task_function("return_document_status")(document, ti) == {
+        "document": document,
+        "job_id": "job-123",
+        "status": "PROCESSING_FAILED",
+        "output_path": None,
+        "date_done": None,
+        "error": "One or more processing tasks failed; see failure details.",
+        "language": "eng",
+        "failure_details": [failure_detail],
+    }
+
+
+def test_return_document_status_attaches_failure_details_to_recorded_status() -> None:
+    """Keep application status details alongside the failing task's log link."""
+    document = {"source": "/source/document", "output": "document.pdf"}
+    recorded_status = {
+        "document": document,
+        "job_id": "job-123",
+        "status": "OCR_JOB_FAILED",
+        "error": "Quiabo returned a failed OCR result",
+    }
+    failure_detail = {
+        "task_id": "process_document.check_job_status",
+        "exception": "AirflowFailException: OCR job failed",
+        "log_url": "https://airflow.example/task-log",
+    }
+    ti = Mock(map_index=2, task_id="process_document.return_document_status")
+
+    def xcom_pull(*, task_ids, key, map_indexes):
+        if key == "document_status" and task_ids == "process_document.check_job_status":
+            return recorded_status
+        if key == "failure_details" and task_ids == "process_document.check_job_status":
+            return failure_detail
+        if key == "return_value" and task_ids == "process_document.determine_language":
+            return "eng"
+        return None
+
+    ti.xcom_pull.side_effect = xcom_pull
+
+    assert task_function("return_document_status")(document, ti) == {
+        **recorded_status,
+        "language": "eng",
+        "failure_details": [failure_detail],
+    }
 
 
 def test_language_and_images_can_run_in_parallel() -> None:
