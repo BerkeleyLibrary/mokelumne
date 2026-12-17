@@ -72,7 +72,9 @@ class DocumentStatus(dict[str, object]):
         )
 
 
-def normalize_results(results: dict | Iterable[dict] | None) -> list[dict]:
+def normalize_results(
+    results: dict | Iterable[dict | None] | None,
+) -> list[dict | None]:
     """Normalize mapped document results to a list.
 
     This works around a bug (fixed in Airflow 3.4.0) whereby tasks mapped over a one-element
@@ -81,7 +83,9 @@ def normalize_results(results: dict | Iterable[dict] | None) -> list[dict]:
     - https://github.com/apache/airflow/pull/69075
 
     :param results: A singleton result, iterable of results, or no results.
+    :type results: dict | Iterable[dict | None] | None
     :returns: Document results as a list.
+    :rtype: list[dict | None]
     """
     return [results] if isinstance(results, dict) else list(results or [])
 
@@ -436,7 +440,7 @@ class SubmitOcrJobOperator(HttpOperator):
             estimated_completion_at - submitted_at
         ).total_seconds()
 
-        return job
+        return job | {"document": self.document}
 
     def process_response(
         self, context: Context, response: Any
