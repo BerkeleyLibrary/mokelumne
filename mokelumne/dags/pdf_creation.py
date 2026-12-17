@@ -484,9 +484,9 @@ def pdf_creation(): # pylint: disable=too-many-locals
 
     @task
     def generate_summary(  # pylint: disable=too-many-arguments
-        results: dict | Iterable[dict | None] | None,
+        results: Iterable[dict | None] | None,
         *,
-        submitted_jobs: dict | Iterable[dict | None] | None,
+        submitted_jobs: Iterable[dict | None] | None,
         manifest: Manifest,
         source: str,
         destination: str,
@@ -500,12 +500,12 @@ def pdf_creation(): # pylint: disable=too-many-locals
             raise AirflowFailException("The document manifest changed during the run.")
         submitted_jobs_by_source = {
             job["document"]["source"]: job
-            for job in pdf_utils.normalize_results(submitted_jobs)
+            for job in (submitted_jobs or [])
             if job is not None and "document" in job
         }
         outcomes = {
             result["document"]["source"]: result
-            for result in pdf_utils.normalize_results(results)
+            for result in (results or [])
             if result is not None
         }
         ordered_results: list[pdf_report.JobResult] = [

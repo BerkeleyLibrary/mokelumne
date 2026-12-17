@@ -356,10 +356,12 @@ class TestPDFCreationDag:
 
         failures = generate_summary(
             document_results,
-            submitted_jobs={
-                "document": {"source": "/src/d"},
-                "job_id": "job-4",
-            },
+            submitted_jobs=[
+                {
+                    "document": {"source": "/src/d"},
+                    "job_id": "job-4",
+                },
+            ],
             manifest={"path": str(manifest), "document_count": 4},
             source="/src", destination="/dest", language="eng", dag_id="pdf_creation", run_id="run-1",
         )
