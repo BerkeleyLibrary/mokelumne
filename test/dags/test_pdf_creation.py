@@ -422,9 +422,16 @@ def test_discovery_reuses_manifest_only_within_the_run(tmp_path: Path) -> None:
     assert Path(new_manifest["path"]).read_text(encoding="utf-8") == "first\nsecond\nthird\n"
 
 
-def test_discovery_rejects_batches_over_configured_mapping_limit(monkeypatch) -> None:
-    """Fail before discovery when a run would exceed Airflow's configured mapping limit."""
-    monkeypatch.setenv("AIRFLOW__CORE__MAX_MAP_LENGTH", "2")
+@pytest.mark.parametrize(
+    ("map_limit", "dag_limit"),
+    [pytest.param(2, 4, id="airflow-limit"), pytest.param(4, 2, id="dag-limit")],
+)
+def test_discovery_rejects_batches_over_either_limit(
+    monkeypatch: pytest.MonkeyPatch, map_limit: int, dag_limit: int, tmp_path: Path,
+) -> None:
+    """Reject oversized batches before accessing the source directory."""
     discover = DAG.get_task("discover_documents").python_callable
+    monkeypatch.setenv("AIRFLOW__CORE__MAX_MAP_LENGTH", str(map_limit))
+    monkeypatch.setitem(discover.__globals__, "MAX_BATCH_SIZE", dag_limit)
     with pytest.raises(AirflowFailException, match="must be between 1 and 2"):
-        discover("/source", "/scratch", 3)
+        discover(str(tmp_path / "source"), str(tmp_path), 3)

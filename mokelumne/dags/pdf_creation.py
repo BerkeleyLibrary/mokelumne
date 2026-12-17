@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypedDict, cast
 
-from airflow.sdk import LoopDecision, Param, Variable, dag, task, task_group
+from airflow.sdk import LoopDecision, Param, Variable, conf, dag, task, task_group
 from airflow.sdk.exceptions import AirflowFailException, AirflowSkipException
 from airflow.sdk.execution_time.loop import LoopContextAccessor
 from airflow.sdk.types import TaskInstance
@@ -180,8 +180,11 @@ def pdf_creation(): # pylint: disable=too-many-locals
     @task(multiple_outputs=False)
     def discover_documents(source: str, run_path: str, batch_size: int) -> Manifest:
         """Create or reuse the run's ordered manifest and validate the batch configuration."""
-        if not 1 <= batch_size <= MAX_BATCH_SIZE:
-            raise AirflowFailException(f"Documents per batch must be between 1 and {MAX_BATCH_SIZE:,}.")
+        batch_limit = min(MAX_BATCH_SIZE, conf.getint("core", "max_map_length"))
+        if not 1 <= batch_size <= batch_limit:
+            raise AirflowFailException(
+                f"Documents per batch must be between 1 and {batch_limit:,}."
+            )
 
         source_path = Path(source)
         manifest_path = Path(run_path) / "manifest.txt"
