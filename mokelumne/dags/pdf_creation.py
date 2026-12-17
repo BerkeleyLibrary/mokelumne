@@ -4,9 +4,9 @@ import logging
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, TypedDict, cast
+from typing import TypedDict, cast
 
-from airflow.sdk import LoopDecision, Param, Variable, conf, dag, task, task_group
+from airflow.sdk import LoopDecision, Param, Variable, dag, task, task_group
 from airflow.sdk.exceptions import AirflowFailException, AirflowSkipException
 from airflow.sdk.execution_time.loop import LoopContextAccessor
 from airflow.sdk.types import TaskInstance
@@ -240,7 +240,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
                         document=document,
                         status=pdf_utils.DocumentStatus.PDF_ALREADY_EXISTS,
                         output_path=existing_filepath,
-                    )
+                    ) # pyright: ignore[reportArgumentType]
                 )
                 raise AirflowSkipException(
                     f"Skipping document because output PDF already exists: {existing_filepath}"
@@ -293,7 +293,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
                         status=pdf_utils.DocumentStatus.ERROR_OCR_JOB_UNSUCCESSFUL,
                         job_id=job_id,
                         error=errmsg,
-                    )
+                    )  # pyright: ignore[reportArgumentType]
                 )
                 raise AirflowFailException(errmsg)
 
@@ -317,7 +317,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
                         date_done=job["date_done"],
                         output_path=output_path,
                         error=errmsg,
-                    )
+                    ) # pyright: ignore[reportArgumentType]
                 )
                 raise AirflowFailException(errmsg)
 
@@ -346,7 +346,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
                         date_done=job["date_done"],
                         output_path=output_path,
                         error=str(e),
-                    )
+                    ) # pyright: ignore[reportArgumentType]
                 )
                 raise AirflowFailException(e)
 
@@ -358,7 +358,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
                     job_id=job.get("id", "UNKNOWN"),
                     date_done=job["date_done"],
                     output_path=published_path,
-                )
+                ) # pyright: ignore[reportArgumentType]
             )
             return document
 
