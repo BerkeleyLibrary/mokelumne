@@ -81,15 +81,21 @@ def test_polling_limits_are_templated() -> None:
         },
         document={"source": "/src/document", "output": "document.pdf"},
         timeout_scaling_factor="{{ params.timeout_scaling_factor }}",
+        queue_wait_budget_seconds="{{ params.queue_wait_budget_seconds }}",
         dag=DAG("test_polling", schedule=None, render_template_as_native_obj=True),
     )
-    context = {"params": {"timeout_scaling_factor": 2.5}}
+    context = {
+        "params": {
+            "timeout_scaling_factor": 2.5,
+            "queue_wait_budget_seconds": 600,
+        },
+    }
 
     sensor.render_template_fields(context)
     sensor.pre_execute(context)
 
     assert sensor.max_wait == timedelta(hours=1)
-    assert sensor.timeout == 300.0
+    assert sensor.timeout == 900.0
     assert sensor.mode == "reschedule"
     assert sensor.exponential_backoff is True
     assert sensor.endpoint == "jobs/job-123"
@@ -97,7 +103,7 @@ def test_polling_limits_are_templated() -> None:
     # Simulate another execution following a reschedule.
     sensor.pre_execute(context)
 
-    assert sensor.timeout == 300.0
+    assert sensor.timeout == 900.0
 
 
 def test_sensor_polls_until_job_finishes(monkeypatch) -> None:
@@ -129,7 +135,7 @@ def test_sensor_polls_until_job_finishes(monkeypatch) -> None:
     )
 
     sensor.pre_execute({})
-    assert sensor.timeout == 180.0
+    assert sensor.timeout == 780.0
     assert not sensor.poke({})
     result = sensor.poke({})
 
