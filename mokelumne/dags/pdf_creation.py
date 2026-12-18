@@ -139,8 +139,9 @@ def manifest_complete(*, loop: LoopContextAccessor) -> LoopDecision:
                 "resolution will be downsampled."
             ),
         ),
-        "batch_size": Param(
-            25,
+        "batch_size": params.configurable_param(
+            "pdf_creation_batch_size_",
+            default=25,
             type="integer",
             minimum=1,
             maximum=MAX_BATCH_SIZE,
