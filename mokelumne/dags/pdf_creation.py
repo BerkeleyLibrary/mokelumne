@@ -85,7 +85,7 @@ def manifest_complete(*, loop: LoopContextAccessor) -> LoopDecision:
             "pdf_creation_destination_volume_",
             default=VALID_PDF_VOLUMES[1],
             type="string",
-            title="Destintation volume",
+            title="Destination volume",
             description="Destination volume where the generated PDFs will be saved.",
             enum=VALID_PDF_VOLUMES,
         ),
@@ -115,6 +115,7 @@ def manifest_complete(*, loop: LoopContextAccessor) -> LoopDecision:
             type="boolean",
             title="Cleanup scratch directory after run?",
             description="If true, the scratch directory will be deleted after a successful run.",
+            section="Advanced Configuration",
         ),
         "timeout_scaling_factor": params.configurable_param(
             "pdf_creation_timeout_scaling_factor_",
@@ -126,6 +127,7 @@ def manifest_complete(*, loop: LoopContextAccessor) -> LoopDecision:
                 "Multiplier applied to the estimated OCR processing time "
                 "to determine how long to wait for a job to complete."
             ),
+            section="Advanced Configuration",
         ),
         "max_resolution": params.configurable_param(
             "pdf_creation_max_resolution_",
@@ -138,6 +140,7 @@ def manifest_complete(*, loop: LoopContextAccessor) -> LoopDecision:
                 "Maximum image resolution in DPI. Images above this "
                 "resolution will be downsampled."
             ),
+            section="Advanced Configuration",
         ),
         "batch_size": params.configurable_param(
             "pdf_creation_batch_size_",
@@ -147,6 +150,7 @@ def manifest_complete(*, loop: LoopContextAccessor) -> LoopDecision:
             maximum=MAX_BATCH_SIZE,
             title="Documents per batch",
             description="Maximum number of documents to process in each loop iteration.",
+            section="Advanced Configuration",
         ),
     },
 )
