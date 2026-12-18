@@ -136,21 +136,26 @@ See `process_document` references above.
 
 ### OCR job timeout and polling
 
-Quiabo returns an `estimated_completion_at` timestamp when an OCR job is submitted. Mokelumne uses this timestamp to calculate the estimated processing duration for each document.
+Quiabo returns an `estimated_completion_at` timestamp when an OCR job is submitted. Mokelumne uses this timestamp to calculate the estimated processing duration for each document. The estimate does not include queue wait time.
 
-The PDF Creation Dag provides a `timeout_scaling_factor` parameter:
+The PDF Creation Dag combines a processing-time multiplier with a separate queue-wait allowance:
 
 | Parameter | Default | Minimum | Description |
 | --- | --- | --- | --- |
-| `timeout_scaling_factor` | `1.5` | `1.0` | Multiplier applied to the estimated OCR processing duration to determine the job timeout. |
+| `timeout_scaling_factor` | `1.5` | `1.0` | Multiplier applied to the estimated OCR processing duration before adding the queue-wait budget. |
+| `queue_wait_budget_seconds` | `600` | `0` | Additional seconds added to the scaled processing estimate to allow the job to wait in Quiabo's queue. |
 
-For example, a job with an estimated processing duration of 120 seconds and the default scaling factor of 1.5 will have a timeout of 180 seconds.
+The sensor timeout is `estimated_processing_seconds * timeout_scaling_factor + queue_wait_budget_seconds`. For example, an estimated processing duration of 120 seconds with the defaults produces a 780-second timeout: 180 seconds for scaled processing plus 600 seconds for queue wait.
+
+The initial 600-second budget is based on the staging artifacts: among the 30 sensor timeouts, queue wait had a median of about 592 seconds and a maximum of about 901 seconds. However, the existing processing allowance already covered part of each job's total elapsed time. Reconstructing the additional time needed beyond the existing timeout gave a maximum of about 494 seconds, so 600 seconds adds roughly 106 seconds of margin for the observed jobs.
+
+Quiabo does not currently expose separate queued and processing phases. This budget therefore adds to the overall sensor timeout; processing overruns can also consume it. A phase-specific queue deadline would require Quiabo to report when a job leaves the queue.
 
 The timeout is calculated independently for each document and remains consistent across sensor reschedules.
 
 Polling is handled automatically using exponential backoff, with a configured base polling interval of 15 seconds and a maximum polling interval of one hour, bounded by the remaining sensor timeout.
 
-Quiabo's processing estimate does not account for queue wait times. A larger scaling factor may be necessary when processing large batches or when OCR workers are heavily loaded.
+The queue-wait budget can be adjusted per Dag run when processing large batches or when OCR workers are heavily loaded. It is separate from the exponential polling interval.
 
 If the sensor times out while waiting for an OCR job, the Airflow task fails. This does not cancel the underlying OCR job in Quiabo.
 

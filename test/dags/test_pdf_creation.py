@@ -44,6 +44,8 @@ class TestPDFCreationDag:
         assert "language" in DAG.params
         assert "timeout_scaling_factor" in DAG.params
         assert DAG.params["timeout_scaling_factor"] == 1.5
+        assert "queue_wait_budget_seconds" in DAG.params
+        assert DAG.params["queue_wait_budget_seconds"] == 600
         assert "max_poll_interval" not in DAG.params
         assert "max_total_poll_time" not in DAG.params
         assert "max_resolution" in DAG.params

@@ -23,6 +23,7 @@ from mokelumne.util import marc, observability
 
 QUIABO_CONN_ID = "quiabo_default"
 DEFAULT_OCR_LANGUAGES = "eng+spa+fra+ita+deu"
+DEFAULT_OCR_QUEUE_WAIT_BUDGET_SECONDS = 600
 IMAGE_EXTENSIONS = {".tif", ".tiff", ".jpg", ".jpeg"}
 MAX_DOCUMENT_IMAGES = 99_999_999
 MM_PER_INCH = 25.4
@@ -452,7 +453,7 @@ class OcrJobSensor(HttpSensor):
 
     template_fields = (
         *HttpSensor.template_fields,
-        "document", "job", "timeout_scaling_factor",
+        "document", "job", "timeout_scaling_factor", "queue_wait_budget_seconds",
     )
 
     def __init__(
@@ -461,6 +462,9 @@ class OcrJobSensor(HttpSensor):
         job: dict[str, Any],
         document: dict[str, str],
         timeout_scaling_factor: float | str = 1.5,
+        queue_wait_budget_seconds: int | float | str = (
+            DEFAULT_OCR_QUEUE_WAIT_BUDGET_SECONDS
+        ),
         http_conn_id: str = QUIABO_CONN_ID,
         **kwargs: Any,
     ) -> None:
@@ -468,7 +472,10 @@ class OcrJobSensor(HttpSensor):
 
         :param job: Job submission response returned by Quiabo.
         :param document: Document associated with the job, used for mapped task labels.
-        :param timeout_scaling_factor: Multiplier applied to the estimated processing duration.
+        :param timeout_scaling_factor: Multiplier applied to estimated processing duration
+            before adding the queue-wait budget.
+        :param queue_wait_budget_seconds: Additional timeout allowance for queue wait.
+        :type queue_wait_budget_seconds: int | float | str
         :param http_conn_id: Airflow connection for Quiabo.
         :param kwargs: Additional Airflow sensor arguments.
         """
@@ -481,6 +488,7 @@ class OcrJobSensor(HttpSensor):
         self.job = job
         self.document = document
         self.timeout_scaling_factor = timeout_scaling_factor
+        self.queue_wait_budget_seconds = queue_wait_budget_seconds
 
     def pre_execute(self, context: Context) -> None:
         """Apply rendered job information and polling limits before each execution.
@@ -489,16 +497,19 @@ class OcrJobSensor(HttpSensor):
         """
         self.endpoint = self.job["job_status"]
         self.max_wait = timedelta(hours=1)
-        self.timeout = (
+        processing_timeout = (
             self.job["estimated_processing_seconds"]
             * float(self.timeout_scaling_factor)
         )
+        self.timeout = processing_timeout + float(self.queue_wait_budget_seconds)
         self.log.info(
             "OCR job timeout: %.2f seconds "
-            "(estimated processing time: %.2f seconds, scaling factor: %.2f)",
+            "(estimated processing time: %.2f seconds, scaling factor: %.2f, "
+            "queue wait budget: %.2f seconds)",
             self.timeout,
             self.job["estimated_processing_seconds"],
             float(self.timeout_scaling_factor),
+            float(self.queue_wait_budget_seconds),
         )
         super().pre_execute(context)
 
