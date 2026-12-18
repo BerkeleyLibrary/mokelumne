@@ -374,6 +374,11 @@ class TestPDFCreationDag:
                 "job_id": "job-2", "status": "PROCESSING_FAILED",
                 "output_path": None, "date_done": None, "error": "boom",
                 "language": None,
+                "failure_details": [{
+                    "task_id": "process_document.await_job_completion",
+                    "exception": "AirflowSensorTimeout: OCR polling expired",
+                    "log_url": "https://airflow.example.test/task-log",
+                }],
             },
             {
                 "document": {"source": "/src/a", "output": "a.pdf"},
@@ -404,6 +409,9 @@ class TestPDFCreationDag:
         assert failures == 2
         assert "4 total: 1 published, 1 skipped, 2 failed" in html
         assert "boom" in html
+        assert "process_document.await_job_completion" in html
+        assert "AirflowSensorTimeout: OCR polling expired" in html
+        assert 'href="https://airflow.example.test/task-log"' in html
         assert "/src/d" in html
         assert "job-4" in html
         assert "Processing failed without a final status" in html

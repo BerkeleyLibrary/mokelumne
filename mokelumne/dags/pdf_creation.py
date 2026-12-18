@@ -618,6 +618,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
                     date_done=result["date_done"],
                     error=result["error"],
                     language=result["language"],
+                    failure_details=result.get("failure_details", []),
                 )
 
         html = pdf_report.render_results_html(
