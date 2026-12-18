@@ -1,8 +1,8 @@
 """Test the pdf_creation DAG."""
 
-import json
 import hashlib
 from copy import copy
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -46,6 +46,7 @@ class TestPDFCreationDag:
         assert "max_poll_interval" not in DAG.params
         assert "max_total_poll_time" not in DAG.params
         assert "max_resolution" in DAG.params
+        assert DAG.params["batch_size"] == 25
 
     def test_submission_polling_and_publication_order(self):
         """Submit prepared requests, poll their jobs, then publish completed PDFs."""
@@ -91,11 +92,16 @@ class TestPDFCreationDag:
         assert "process_document.check_if_processed" in workspace.upstream_task_ids
 
     def test_documents_are_processed_in_a_mapped_group(self):
-        """Map the document-processing group over discovery results."""
-        group = DAG.task_group.children["process_document"]
+        """Map the document-processing group over the current loop batch."""
+        loop = DAG.task_group.children["process_batch"]
+        group = loop.children["process_document"]
         assert {task.task_id for task in group.iter_mapped_dependencies()} == {
-            "discover_documents",
+            "read_batch",
         }
+        assert loop.max_iterations == 10_000
+        assert "discover_documents" in DAG.get_task("read_batch").upstream_task_ids
+        assert "process_document.return_document_status" in DAG.get_task("finish_batch").upstream_task_ids
+        assert DAG.get_task("manifest_complete").upstream_task_ids == {"finish_batch"}
         assert "prepare_run_directory" in DAG.get_task("discover_documents").upstream_task_ids
         assert "validate_inputs" in DAG.get_task("prepare_run_directory").upstream_task_ids
 
@@ -295,51 +301,18 @@ class TestPDFCreationDag:
         assert status["status"] == "PUBLISH_FAILED"
         assert status["error"] == "destination unavailable"
 
-    @pytest.mark.parametrize("results", [
-        {"job_id": "job-123", "status": "PUBLISHED"},
-        [{"job_id": "job-123", "status": "PUBLISHED"}],
-    ])
-    def test_check_for_errors_succeeds_when_all_publications_succeed(self, results):
-        """Accept successful processing as either a singleton or mapped results."""
-        assert check_for_errors(results) is None
+    def test_check_for_errors_succeeds_when_report_has_no_failures(self):
+        """Accept a completed run whose report counts only publications and skips."""
+        assert check_for_errors(0) is None
 
-    def test_check_for_errors_accepts_skips_alongside_publication(self):
-        """Succeed when at least one document was published and the others were skipped."""
-        assert check_for_errors([
-            {"status": "PUBLISHED"},
-            {"status": "PDF_ALREADY_EXISTS"},
-        ]) is None
-
-    def test_check_for_errors_accepts_all_skipped_documents(self):
-        """Succeed when discovered documents already have output PDFs."""
-        assert check_for_errors([
-            {"status": "PDF_ALREADY_EXISTS"},
-            {"status": "PDF_ALREADY_EXISTS"},
-        ]) is None
-
-    @pytest.mark.parametrize("status", ["PDF_VALIDATION_FAILED", "PUBLISH_FAILED"])
-    def test_check_for_errors_fails_for_unsuccessful_publication(self, status):
-        """Fail with document details when a publication did not succeed."""
-        failed = {"job_id": "job-123", "status": status, "error": "publication error"}
-        with pytest.raises(AirflowFailException) as exc_info:
-            check_for_errors([
-                {"status": "PUBLISHED"},
-                {"status": "PDF_ALREADY_EXISTS"},
-                failed,
-            ])
-
-        assert json.loads(str(exc_info.value)) == {
-            "message": "Some documents failed to publish", "unpublished": [failed],
-        }
-
-    def test_check_for_errors_fails_when_no_documents_are_discovered(self):
-        """Fail when discovery produced no document results."""
-        with pytest.raises(AirflowFailException, match="No documents were discovered"):
-            check_for_errors([])
+    def test_check_for_errors_fails_when_report_has_failures(self):
+        """Fail and direct users to the written report for document details."""
+        with pytest.raises(AirflowFailException, match=r"2 document\(s\) failed to publish"):
+            check_for_errors(2)
 
     def test_summary_follows_document_statuses(self):
         """Render collected document statuses before the final error check."""
-        assert "process_document.return_document_status" in (
+        assert "manifest_complete" in (
             DAG.get_task("generate_summary").upstream_task_ids
         )
         assert "generate_summary" in DAG.get_task("check_for_errors").upstream_task_ids
@@ -351,6 +324,8 @@ class TestPDFCreationDag:
             generate_summary.__globals__, "static_files_run_dir",
             lambda dag_id, run_id: tmp_path,
         )
+        manifest = tmp_path / "manifest.txt"
+        manifest.write_text("a\nb\nc\nd\n", encoding="utf-8")
         document_results = [
             {
                 "document": {"source": "/src/b", "output": "b.pdf"},
@@ -364,14 +339,23 @@ class TestPDFCreationDag:
                 "date_done": "2026-11-04T00:00:00+00:00", "error": None,
                 "language": "eng+fra",
             },
+            {
+                "document": {"source": "/src/c", "output": "c.pdf"},
+                "job_id": None, "status": "PDF_ALREADY_EXISTS", "output_path": "/dest/c.pdf",
+                "date_done": None, "error": None, "language": None,
+            },
         ]
 
-        output_dir = generate_summary(document_results, "/src", "/dest", "eng", "pdf_creation", "run-1")
+        failures = generate_summary(
+            document_results, manifest={"path": str(manifest), "document_count": 4},
+            source="/src", destination="/dest", language="eng", dag_id="pdf_creation", run_id="run-1",
+        )
 
         html = (tmp_path / "index.html").read_text(encoding="utf-8")
-        assert output_dir == str(tmp_path)
-        assert "2 total: 1 published, 0 skipped, 1 failed" in html
+        assert failures == 2
+        assert "4 total: 1 published, 1 skipped, 2 failed" in html
         assert "boom" in html
+        assert "No processing status was recorded for d." in html
 
 
 def test_map_index_uses_document_directory_name() -> None:
@@ -409,3 +393,45 @@ def test_http_task_map_index_uses_document_directory_name(task_id: str) -> None:
     }
 
     assert task.render_template(task.map_index_template, {"task": task}) == "tesseract-failure"
+
+
+def test_discovery_reuses_manifest_only_within_the_run(tmp_path: Path) -> None:
+    """Retries use the existing snapshot, and a new run sees newly added documents."""
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in ("third", "first"):
+        document = source / name
+        document.mkdir()
+        (document / "page.tif").touch()
+    first_run, next_run = tmp_path / "first_run", tmp_path / "next_run"
+    first_run.mkdir()
+    next_run.mkdir()
+    discover = DAG.get_task("discover_documents").python_callable
+
+    initial = discover(str(source), str(first_run), 2)
+    new_document = source / "second"
+    new_document.mkdir()
+    (new_document / "page.tif").touch()
+
+    assert discover(str(source), str(first_run), 2) == initial
+    assert initial["document_count"] == 2
+    assert Path(initial["path"]) == first_run / "manifest.txt"
+    assert Path(initial["path"]).read_text(encoding="utf-8") == "first\nthird\n"
+    new_manifest = discover(str(source), str(next_run), 2)
+    assert new_manifest["document_count"] == 3
+    assert Path(new_manifest["path"]).read_text(encoding="utf-8") == "first\nsecond\nthird\n"
+
+
+@pytest.mark.parametrize(
+    ("map_limit", "dag_limit"),
+    [pytest.param(2, 4, id="airflow-limit"), pytest.param(4, 2, id="dag-limit")],
+)
+def test_discovery_rejects_batches_over_either_limit(
+    monkeypatch: pytest.MonkeyPatch, map_limit: int, dag_limit: int, tmp_path: Path,
+) -> None:
+    """Reject oversized batches before accessing the source directory."""
+    discover = DAG.get_task("discover_documents").python_callable
+    monkeypatch.setenv("AIRFLOW__CORE__MAX_MAP_LENGTH", str(map_limit))
+    monkeypatch.setitem(discover.__globals__, "MAX_BATCH_SIZE", dag_limit)
+    with pytest.raises(AirflowFailException, match="must be between 1 and 2"):
+        discover(str(tmp_path / "source"), str(tmp_path), 3)

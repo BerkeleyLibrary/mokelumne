@@ -9,14 +9,14 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any, cast
 
-from airflow.exceptions import AirflowException
+import pyvips  # type: ignore[import-untyped]
 from airflow.providers.http.hooks.http import HttpHook
 from airflow.providers.http.operators.http import HttpOperator
 from airflow.providers.http.sensors.http import HttpSensor
 from airflow.sdk import Context, PokeReturnValue
 from airflow.sdk.configuration import conf
+from airflow.sdk.exceptions import AirflowException
 from celery.states import ALL_STATES, READY_STATES
-import pyvips  # type: ignore[import-untyped]
 from requests import Response
 
 from mokelumne.providers.alma.hooks.alma import AlmaHook
@@ -406,10 +406,13 @@ class SubmitOcrJobOperator(HttpOperator):
         missing = sorted(set(requested).difference(self.available_languages))
         if missing:
             raise AirflowException(f"OCR languages unavailable in Quiabo: {', '.join(missing)}")
-        payload["correlation_id"] = observability.task_instance_correlation_id(
+        correlation_id = observability.task_instance_correlation_id(
             ti=context["ti"],
             instance_name=conf.get("api", "instance_name", fallback="mokelumne"),
         )
+        if (loop := context.get("loop")) is not None:
+            correlation_id = f"{correlation_id}/iteration-{loop.index}"
+        payload["correlation_id"] = correlation_id
 
         self.request_kwargs["json"] = payload
         submitted_at = datetime.now(timezone.utc)

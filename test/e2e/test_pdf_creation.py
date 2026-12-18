@@ -110,6 +110,7 @@ def test_unavailable_language_fails_submission(api_client: ApiClient, dag_run_id
             logs = tasks.get_log(
                 dag_id=run.dag_id, dag_run_id=dag_run_id, task_id=submission.task_id,
                 try_number=submission.try_number, map_index=submission.map_index,
+                region_id=submission.region_id, region_index=submission.region_index,
                 full_content=True,
             )
             assert f"OCR languages unavailable in Quiabo: {unavailable}" in str(logs.content)
@@ -119,7 +120,7 @@ def test_unavailable_language_fails_submission(api_client: ApiClient, dag_run_id
     ("has_existing_pdf", "expected_state", "lookup_state"),
     [
         pytest.param(False, "failed", "upstream_failed", id="no-documents"),
-        pytest.param(True, "success", "skipped", id="all-skipped"),
+        pytest.param(True, "success", "success", id="all-skipped"),
     ],
 )
 def test_run_without_pending_ocr_skips_language_lookup(

@@ -1,8 +1,11 @@
 """Provides storage management routines."""
 
 import os
-
+import stat
+from collections.abc import Iterable
+from itertools import islice
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Optional, List
 
 SOURCE_VOLUMES = [
@@ -72,6 +75,91 @@ def validate_path(path: str | Path, kind: str | None = None) -> Path:
         )
 
     return path
+
+
+def regular_file_exists(path: Path) -> bool:
+    """Check whether a path exists as a regular file, rejecting other file types.
+
+    :param Path path: File to check without following a final symlink.
+    :returns: Whether the file exists.
+    :rtype: bool
+    """
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"Expected a regular file: {path}")
+    return True
+
+
+def _manifest_directory(root: Path, name: str) -> Path:
+    """Resolve a manifest entry to an immediate, non-symlinked child of the root.
+
+    :param Path root: Canonical source directory.
+    :param str name: Single directory name from the manifest.
+    :returns: The path to the manifest entry.
+    :rtype: Path
+    """
+    if name in {"", ".", ".."} or any(char in name for char in "/\x00\r\n"):
+        raise ValueError(f"Invalid directory name in manifest: {name!r}")
+    path = root / name
+    if path.is_symlink():
+        raise ValueError(f"Symlinked directory in manifest: {path}")
+    return path
+
+
+def write_directory_manifest(path: Path, root: Path, names: Iterable[str]) -> None:
+    """Publish a UTF-8 directory manifest once, even if two attempts race.
+
+    :param Path path: Destination manifest file on shared storage.
+    :param Path root: Directory whose immediate children are listed.
+    :param Iterable[str] names: Directory names in processing order.
+    """
+    root = root.resolve()
+    entries = [_manifest_directory(root, name).name for name in names]
+    if not entries or len(entries) != len(set(entries)):
+        raise ValueError("Expected a nonempty manifest with unique directory names")
+
+    with TemporaryDirectory(dir=path.parent) as temp_dir:
+        staged = Path(temp_dir) / path.name
+        staged.write_text("".join(f"{name}\n" for name in entries), encoding="utf-8")
+        try:
+            path.hardlink_to(staged)
+        except FileExistsError:
+            if not regular_file_exists(path):
+                raise
+
+
+def read_directory_manifest(
+    path: Path, root: Path, *, offset: int = 0, limit: int | None = None,
+) -> tuple[list[Path], int, bool]:
+    """Read a directory manifest or resume reading one at a previous byte offset.
+
+    :param Path path: An immutable UTF-8 manifest containing one directory name per line.
+    :param Path root: Directory whose immediate children are listed.
+    :param int offset: Byte offset to resume reading from.
+    :param limit: Maximum number of entries to read, or None for the entire manifest.
+    :type limit: int | None
+    :returns: Directory paths, the next byte offset, and whether the reader reached EOF.
+    :rtype: tuple[list[Path], int, bool]
+    """
+    if not regular_file_exists(path):
+        raise FileNotFoundError(f"Directory manifest does not exist: {path}")
+
+    root = root.resolve()
+    with path.open("rb") as lines:
+        lines.seek(offset)
+        entries = [
+            _manifest_directory(root, line.decode("utf-8").removesuffix("\n"))
+            for line in islice(lines, limit)
+        ]
+        next_offset = lines.tell()
+        at_end = not lines.read(1)
+
+    if not entries or len(entries) != len(set(entries)):
+        raise ValueError("Expected a nonempty manifest with unique directory names")
+    return entries, next_offset, at_end
 
 
 def get_assets_volumes(include_fixtures: bool = False) -> List[str]:
