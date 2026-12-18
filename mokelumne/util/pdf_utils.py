@@ -1,6 +1,7 @@
 """Utilities and Airflow integrations for PDF creation."""
 
 import hashlib
+import math
 import re
 import shutil
 from datetime import datetime, timedelta, timezone
@@ -14,7 +15,7 @@ from airflow.providers.http.operators.http import HttpOperator
 from airflow.providers.http.sensors.http import HttpSensor
 from airflow.sdk import Context, PokeReturnValue
 from airflow.sdk.configuration import conf
-from airflow.sdk.exceptions import AirflowException
+from airflow.sdk.exceptions import AirflowException, AirflowSensorTimeout
 from celery.states import ALL_STATES, READY_STATES
 from requests import Response
 
@@ -415,9 +416,11 @@ class SubmitOcrJobOperator(HttpOperator):
                 "Quiabo returned an estimated completion timestamp without a timezone"
             )
 
-        job["estimated_processing_seconds"] = (
-            estimated_completion_at - submitted_at
-        ).total_seconds()
+        estimate = job.get("estimated_processing_seconds")
+        if not valid_processing_estimate(estimate):
+            job["estimated_processing_seconds"] = (
+                estimated_completion_at - submitted_at
+            ).total_seconds()
 
         return job | {"document": self.document}
 
@@ -443,6 +446,37 @@ class SubmitOcrJobOperator(HttpOperator):
             raise AirflowException("Quiabo returned an invalid job submission response")
         self.log.info("Job submission accepted: %s", payload)
         return payload
+
+
+def valid_processing_estimate(value: object) -> bool:
+    """Check that Quiabo supplied a finite, nonnegative duration."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0
+    )
+
+
+def ocr_deadline(
+    payload: dict, queue_budget: float, scaling_factor: float,
+) -> tuple[str, datetime] | None:
+    """Return the phase and absolute deadline when service timing is usable."""
+    estimate = payload.get("estimated_processing_seconds")
+    if not valid_processing_estimate(estimate) or "started_at" not in payload:
+        return None
+    try:
+        submitted = datetime.fromisoformat(payload["submitted_at"])
+        raw_start = payload["started_at"]
+        started = datetime.fromisoformat(raw_start) if raw_start is not None else None
+        if submitted.utcoffset() is None or (started is not None and started.utcoffset() is None):
+            return None
+        queue_deadline = submitted + timedelta(seconds=queue_budget)
+        if started is None or started > queue_deadline:
+            return "queue", queue_deadline
+        return "processing", started + timedelta(seconds=estimate * scaling_factor)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
 
 
 class OcrJobSensor(HttpSensor):
@@ -478,7 +512,7 @@ class OcrJobSensor(HttpSensor):
         """
         super().__init__(
             endpoint="", http_conn_id=http_conn_id,
-            response_check=self.check_job_completion,
+            response_check=self.check_job_deadline,
             mode="reschedule", deferrable=False,
             poke_interval=15, exponential_backoff=True, **kwargs,
         )
@@ -509,6 +543,23 @@ class OcrJobSensor(HttpSensor):
             float(self.queue_wait_budget_seconds),
         )
         super().pre_execute(context)
+
+    def check_job_deadline(self, response: Response) -> PokeReturnValue:
+        """Return terminal results or enforce the current service-side timing budget."""
+        completion = self.check_job_completion(response)
+        if completion:
+            return completion
+
+        deadline = ocr_deadline(
+            response.json(),
+            float(self.queue_wait_budget_seconds),
+            float(self.timeout_scaling_factor),
+        )
+        if deadline is not None:
+            phase, expires_at = deadline
+            if datetime.now(timezone.utc) >= expires_at:
+                raise AirflowSensorTimeout(f"Quiabo OCR job exceeded its {phase} deadline.")
+        return completion
 
     @staticmethod
     def check_job_completion(response: Response) -> PokeReturnValue:
