@@ -132,7 +132,7 @@ class TestRenderResultsHtml:
 
         assert "AirflowSensorTimeout: Sensor timed out" in html
         assert (
-            '<ahref="https://airflow.example/task-log">Airflowtasklog</a>'
+            '<ahref="https://airflow.example/task-log">ViewAirflowtasklog</a>'
             in "".join(html.split())
         )
 
