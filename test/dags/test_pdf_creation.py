@@ -373,6 +373,7 @@ class TestPDFCreationDag:
         assert "/src/d" in html
         assert "job-4" in html
         assert "Processing failed without a final status" in html
+        assert html.index("/src/b") < html.index("/src/d")
 
 
 def test_map_index_uses_document_directory_name() -> None:

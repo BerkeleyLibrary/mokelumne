@@ -4,7 +4,7 @@ import logging
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import TypedDict
 
 from airflow.sdk import LoopDecision, Param, Variable, conf, dag, task, task_group
 from airflow.sdk.exceptions import AirflowFailException, AirflowSkipException
@@ -503,35 +503,44 @@ def pdf_creation(): # pylint: disable=too-many-locals
             for job in (submitted_jobs or [])
             if job is not None and "document" in job
         }
-        outcomes = {
-            result["document"]["source"]: result
-            for result in (results or [])
-            if result is not None
-        }
-        ordered_results: list[pdf_report.JobResult] = [
-            cast(pdf_report.JobResult, outcomes.get(str(document)) or {
-                "document": {
+        report_results_by_source: dict[str, pdf_report.JobResult] = {
+            str(document): pdf_report.JobResult(
+                document={
                     "source": str(document),
                     "output": f"{document.name}.pdf",
                 },
-                "job_id": submitted_jobs_by_source.get(str(document), {}).get("job_id"),
-                "status": pdf_utils.DocumentStatus.ERROR_PROCESSING,
-                "output_path": None,
-                "date_done": None,
-                "error": (
+                job_id=submitted_jobs_by_source.get(str(document), {}).get("job_id"),
+                status=pdf_utils.DocumentStatus.ERROR_PROCESSING,
+                output_path=None,
+                date_done=None,
+                error=(
                     "Processing failed without a final status; "
                     "see the failed task logs for details."
                 ),
-                "language": None,
-            })
+                language=None,
+            )
             for document in documents
-        ]
+        }
+        for result in results or []:
+            if result is None or "document" not in result:
+                continue
+            document_source = result["document"]["source"]
+            if document_source in report_results_by_source:
+                report_results_by_source[document_source] = pdf_report.JobResult(
+                    document=result["document"],
+                    job_id=result["job_id"],
+                    status=result["status"],
+                    output_path=result["output_path"],
+                    date_done=result["date_done"],
+                    error=result["error"],
+                    language=result["language"],
+                )
 
         html = pdf_report.render_results_html(
             source=source,
             destination=destination,
             language=language,
-            results=ordered_results,
+            results=report_results_by_source.values(),
         )
 
         output_dir = static_files_run_dir(dag_id, run_id)
@@ -540,7 +549,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
             result["status"] not in {
                 pdf_utils.DocumentStatus.PUBLISHED, pdf_utils.DocumentStatus.PDF_ALREADY_EXISTS,
             }
-            for result in ordered_results
+            for result in report_results_by_source.values()
         )
 
     @task
