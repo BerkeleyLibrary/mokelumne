@@ -127,7 +127,7 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
 
     assert sensor.endpoint == "jobs/job-123"
     assert sensor.job["estimated_completion_at"] == payload["estimated_completion_at"]
-    assert sensor.timeout == 180.0
+    assert sensor.timeout == 780.0
 
 
 def test_fetch_ocr_languages_skips_lookup_without_pending_documents(tmp_path: Path, monkeypatch) -> None:
