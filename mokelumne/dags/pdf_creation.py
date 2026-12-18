@@ -4,7 +4,7 @@ import logging
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import TypedDict
 
 from airflow.sdk import LoopDecision, Param, Variable, conf, dag, task, task_group
 from airflow.sdk.exceptions import AirflowFailException, AirflowSkipException
@@ -370,21 +370,21 @@ def pdf_creation(): # pylint: disable=too-many-locals
             )
             return document
 
+        @task(map_index_template=TASKFLOW_DOCUMENT_INDEX, trigger_rule="none_failed")
+        def wait_for_document_completion(
+            document: pdf_utils.DocumentWorkItem,
+        ) -> None:
+            """Wait until document tasks succeed, skip, or exhaust their retries."""
+            logger.debug("Document processing completed for %s", document["source"])
+
         @task(map_index_template=TASKFLOW_DOCUMENT_INDEX, trigger_rule="all_done")
         def return_document_status(
             document: pdf_utils.DocumentWorkItem,
             ti: TaskInstance
-        ) -> dict:
-            """Return a standardized pdf_utils.DocumentStatus summary for the doc
-            Handles skips, exceptions, and success-cases."""
+        ) -> dict | None:
+            """Return a recorded status, leaving failures for run-level reconciliation."""
 
             group_id = ti.task_id.rsplit(".", 1)[0]
-            language = ti.xcom_pull(
-                task_ids=f"{group_id}.determine_language",
-                key="return_value",
-                map_indexes=ti.map_index,
-            )
-
             for task_id in (
                 "publish_pdf",
                 "validate_pdf",
@@ -397,17 +397,14 @@ def pdf_creation(): # pylint: disable=too-many-locals
                     map_indexes=ti.map_index,
                 )
                 if status is not None:
-                    return status | {"language": language}
+                    language = ti.xcom_pull(
+                        task_ids=f"{group_id}.determine_language",
+                        key="return_value",
+                        map_indexes=ti.map_index,
+                    )
+                    return status | {"document": document, "language": language}
 
-            return {
-                "document": document,
-                "job_id": None,
-                "status": pdf_utils.DocumentStatus.ERROR_PROCESSING,
-                "output_path": None,
-                "date_done": datetime.now(timezone.utc).isoformat(),
-                "error": "Processing ended without a recorded status; see task logs.",
-                "language": language,
-            }
+            return None
 
         processed_check = check_if_processed(
             document=document,
@@ -443,9 +440,11 @@ def pdf_creation(): # pylint: disable=too-many-locals
             job=validated_job,
             destination=destination,
         )
+        processing_complete = wait_for_document_completion(document=document)
         document_status = return_document_status(document=document)
 
-        [language, file_list, published_doc] >> document_status
+        [language, file_list, published_doc] >> processing_complete
+        processing_complete >> document_status
 
         return document_status
 
@@ -485,8 +484,9 @@ def pdf_creation(): # pylint: disable=too-many-locals
 
     @task
     def generate_summary(  # pylint: disable=too-many-arguments
-        results: Iterable[dict | None],
+        results: Iterable[dict | None] | None,
         *,
+        submitted_jobs: Iterable[dict | None] | None,
         manifest: Manifest,
         source: str,
         destination: str,
@@ -498,26 +498,49 @@ def pdf_creation(): # pylint: disable=too-many-locals
         documents, _, _ = storage.read_directory_manifest(Path(manifest["path"]), Path(source))
         if len(documents) != manifest["document_count"]:
             raise AirflowFailException("The document manifest changed during the run.")
-        outcomes = {
-            result["document"]["source"]: result for result in results if result is not None
+        submitted_jobs_by_source = {
+            job["document"]["source"]: job
+            for job in (submitted_jobs or [])
+            if job is not None and "document" in job
         }
-        ordered_results: list[pdf_report.JobResult] = [
-            cast(pdf_report.JobResult, outcomes.get(str(document)) or {
-                "job_id": None,
-                "status": pdf_utils.DocumentStatus.ERROR_PROCESSING,
-                "output_path": None,
-                "date_done": None,
-                "error": f"No processing status was recorded for {document.name}.",
-                "language": None,
-            })
+        report_results_by_source: dict[str, pdf_report.JobResult] = {
+            str(document): pdf_report.JobResult(
+                document={
+                    "source": str(document),
+                    "output": f"{document.name}.pdf",
+                },
+                job_id=submitted_jobs_by_source.get(str(document), {}).get("job_id"),
+                status=pdf_utils.DocumentStatus.ERROR_PROCESSING,
+                output_path=None,
+                date_done=None,
+                error=(
+                    "Processing failed without a final status; "
+                    "see the failed task logs for details."
+                ),
+                language=None,
+            )
             for document in documents
-        ]
+        }
+        for result in results or []:
+            if result is None or "document" not in result:
+                continue
+            document_source = result["document"]["source"]
+            if document_source in report_results_by_source:
+                report_results_by_source[document_source] = pdf_report.JobResult(
+                    document=result["document"],
+                    job_id=result["job_id"],
+                    status=result["status"],
+                    output_path=result["output_path"],
+                    date_done=result["date_done"],
+                    error=result["error"],
+                    language=result["language"],
+                )
 
         html = pdf_report.render_results_html(
             source=source,
             destination=destination,
             language=language,
-            results=ordered_results,
+            results=report_results_by_source.values(),
         )
 
         output_dir = static_files_run_dir(dag_id, run_id)
@@ -526,7 +549,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
             result["status"] not in {
                 pdf_utils.DocumentStatus.PUBLISHED, pdf_utils.DocumentStatus.PDF_ALREADY_EXISTS,
             }
-            for result in ordered_results
+            for result in report_results_by_source.values()
         )
 
     @task
@@ -576,6 +599,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
 
     failures = generate_summary(
         results=batches["process_document"]["return_document_status"].output,
+        submitted_jobs=batches["process_document"]["submit_ocr_job"].output,
         manifest=manifest,
         source=source_path,
         destination=destination_path,

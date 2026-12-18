@@ -183,6 +183,7 @@ def test_execute_calculates_estimated_processing_seconds(
 
     assert result == {
         **payload,
+        "document": operator.document,
         "estimated_processing_seconds": 120.0,
     }
 

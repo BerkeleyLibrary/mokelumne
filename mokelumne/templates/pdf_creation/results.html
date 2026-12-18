@@ -21,12 +21,13 @@
   <h2>Failed ({{ failed|length }})</h2>
   <table>
     <thead>
-      <tr><th>Job</th><th>Status</th><th>OCR Language</th><th>Completed At</th><th>Output</th><th>Error</th></tr>
+      <tr><th>Document</th><th>Job ID</th><th>Status</th><th>OCR Language</th><th>Completed At</th><th>Output</th><th>Error</th></tr>
     </thead>
     <tbody>
       {% for job in failed %}
       <tr>
-        <td>{{ job.job_id }}</td>
+        <td>{{ job.document.source if job.get("document") else "N/A" }}</td>
+        <td>{{ job.job_id or "N/A" }}</td>
         <td>{{ job.status }}</td>
         <td>{{ job.language or "N/A" }}</td>
         <td>{{ job.date_done }}</td>

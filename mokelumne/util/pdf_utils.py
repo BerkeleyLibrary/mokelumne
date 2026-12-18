@@ -3,7 +3,6 @@
 import hashlib
 import re
 import shutil
-from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from pathlib import Path
@@ -70,20 +69,6 @@ class DocumentStatus(dict[str, object]):
                 "error": error,
             },
         )
-
-
-def normalize_results(results: dict | Iterable[dict] | None) -> list[dict]:
-    """Normalize mapped document results to a list.
-
-    This works around a bug (fixed in Airflow 3.4.0) whereby tasks mapped over a one-element
-    input return a single scalar output rather than a list with one item. See:
-    - https://airflow.apache.org/docs/apache-airflow/3.4.0/release_notes.html#airflow-3-4-0-2026-11-06
-    - https://github.com/apache/airflow/pull/69075
-
-    :param results: A singleton result, iterable of results, or no results.
-    :returns: Document results as a list.
-    """
-    return [results] if isinstance(results, dict) else list(results or [])
 
 
 def validate_source_structure(source_path: Path) -> None:
@@ -436,7 +421,7 @@ class SubmitOcrJobOperator(HttpOperator):
             estimated_completion_at - submitted_at
         ).total_seconds()
 
-        return job
+        return job | {"document": self.document}
 
     def process_response(
         self, context: Context, response: Any

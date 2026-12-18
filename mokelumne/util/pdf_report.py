@@ -21,7 +21,8 @@ class FinishedOcrJob(TypedDict):
 class JobResult(TypedDict):
     """One normalized row in the PDF creation report."""
 
-    job_id: str
+    document: NotRequired[dict[str, str]]
+    job_id: str | None
     status: str
     output_path: str | None
     date_done: str | None
@@ -44,21 +45,27 @@ def render_results_html(
     :param language: OCR language code, or an empty string for automatic selection.
     :type language: str
     :param results: Job results with ``job_id``, ``status``, ``output_path``,
-        ``date_done``, ``error`` and ``language`` keys; ``None`` entries are ignored.
+        ``date_done``, ``error`` and ``language`` keys. A document identifies
+        failures without a recorded processing status; ``None`` entries are ignored.
     :type results: Iterable[JobResult | None]
     :returns: The rendered HTML document.
     :rtype: str
     """
-    results = [job for job in results if job is not None]
-    published = [job for job in results if job["status"] == PUBLISHED]
-    skipped = [job for job in results if job["status"] == PDF_ALREADY_EXISTS]
-    failed = [job for job in results if job["status"] not in {PUBLISHED, PDF_ALREADY_EXISTS}]
+    normalized_results: list[JobResult] = [
+        job for job in results if job is not None
+    ]
+    published = [job for job in normalized_results if job["status"] == PUBLISHED]
+    skipped = [job for job in normalized_results if job["status"] == PDF_ALREADY_EXISTS]
+    failed = [
+        job for job in normalized_results
+        if job["status"] not in {PUBLISHED, PDF_ALREADY_EXISTS}
+    ]
     return render(
         "pdf_creation/results.html",
         source=source,
         destination=destination,
         language=language,
-        total=len(results),
+        total=len(normalized_results),
         published=published,
         skipped=skipped,
         failed=failed,

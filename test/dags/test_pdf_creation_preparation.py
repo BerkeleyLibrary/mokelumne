@@ -93,6 +93,7 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
     job = submit.execute({"ti": ti, "loop": SimpleNamespace(index=2)})
     assert job == {
         **payload,
+        "document": document,
         "estimated_processing_seconds": 120.0,
     }
 
@@ -209,11 +210,11 @@ def test_return_document_status_recovers_status_and_language(
     )
 
     ti.xcom_pull.side_effect = [
-        language,
         *(
             recorded_status if task_id == status_task else None
-            for task_id in task_ids
+            for task_id in task_ids[:task_ids.index(status_task) + 1]
         ),
+        language,
     ]
 
     assert task_function("return_document_status")(document, ti) == {
@@ -222,11 +223,6 @@ def test_return_document_status_recovers_status_and_language(
     }
 
     assert ti.xcom_pull.call_args_list == [
-        call(
-            task_ids="process_document.determine_language",
-            key="return_value",
-            map_indexes=2,
-        ),
         *(
             call(
                 task_ids=f"process_document.{task_id}",
@@ -235,34 +231,23 @@ def test_return_document_status_recovers_status_and_language(
             )
             for task_id in task_ids[:task_ids.index(status_task) + 1]
         ),
+        call(
+            task_ids="process_document.determine_language",
+            key="return_value",
+            map_indexes=2,
+        ),
     ]
 
 
-@pytest.mark.parametrize(
-    "language",
-    [
-        pytest.param("eng+fra", id="language-determined"),
-        pytest.param(None, id="language-not-determined"),
-    ],
-)
-def test_return_document_status_without_recorded_status(
-    language: str | None,
-) -> None:
-    """Preserve the language when processing ends without a recorded status."""
+def test_return_document_status_without_recorded_status() -> None:
+    """Leave missing statuses for run-level reconciliation."""
     document = {"source": "/source/document", "output": "document.pdf"}
     ti = Mock(map_index=2, task_id="process_document.return_document_status")
-    ti.xcom_pull.side_effect = [language, None, None, None, None]
+    ti.xcom_pull.return_value = None
 
     result = task_function("return_document_status")(document, ti)
 
-    assert result["document"] == document
-    assert result["status"] == "PROCESSING_FAILED"
-    assert result["language"] == language
-    assert result["job_id"] is None
-    assert result["output_path"] is None
-    assert result["error"] == (
-        "Processing ended without a recorded status; see task logs."
-    )
+    assert result is None
 
 
 def test_language_and_images_can_run_in_parallel() -> None:
