@@ -90,8 +90,9 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
     ti = mock_ti(
         dag_id="pdf_creation", run_id="test_run",
         task_id="process_document.submit_ocr_job", map_index=1,
+        loop=SimpleNamespace(index=2), try_number=3,
     )
-    job = submit.execute({"ti": ti, "loop": SimpleNamespace(index=2)})
+    job = submit.execute({"ti": ti})
     assert job == {
         **payload,
         "document": document,
@@ -111,7 +112,7 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
     assert json.loads(request.body) == {
         "filelist": file_list,
         "languages": ["eng", "fra"],
-        "correlation_id": "test/pdf_creation/test_run/process_document.submit_ocr_job/1/iteration-2",
+        "correlation_id": "test/pdf_creation/test_run/process_document.submit_ocr_job/iteration-2/1/3",
     }
 
     image_path = Path(workspace) / "00000001.tif"
