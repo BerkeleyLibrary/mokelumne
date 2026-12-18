@@ -440,9 +440,9 @@ def pdf_creation(): # pylint: disable=too-many-locals
             job=validated_job,
             destination=destination,
         )
+        processing_complete = wait_for_document_completion(document=document)
         document_status = return_document_status(document=document)
 
-        processing_complete = wait_for_document_completion(document=document)
         [language, file_list, published_doc] >> processing_complete
         processing_complete >> document_status
 
