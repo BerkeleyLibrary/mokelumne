@@ -35,7 +35,7 @@
         <td>
           {{ job.error or "" }}
           {% for detail in job.get("failure_details", []) %}
-          <div>{{ detail.task_id }}: {{ detail.exception }} <a href="{{ detail.log_url }}">Airflow task log</a></div>
+          <div><details><summary>{{ detail.task_id }} (<a href="{{ detail.log_url }}">View Airflow task log</a>)</summary>{{ detail.exception }}</details></div>
           {% endfor %}
         </td>
       </tr>
