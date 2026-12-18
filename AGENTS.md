@@ -6,8 +6,8 @@ Mokelumne is the UC Berkeley Library's [Apache Airflow](https://airflow.apache.o
 deployment. It contains Dags, shared Python utilities, custom providers and plugins
 local Docker Compose infrastructure, and the tests used to validate them.
 
-Dependencies are declared in  `pyproject.toml`, constrained by 
-`constraints.txt`, and pinned with hashes in `requirements.txt`. 
+Dependencies are declared in  `pyproject.toml`, constrained by
+`constraints.txt`, and pinned with hashes in `requirements.txt`.
 Airflow and its supporting services run through Docker Compose;
 prefer testing in those containers so the Python and Airflow versions
 match CI and our deployment environments.
@@ -103,7 +103,7 @@ test from a freshly rebuilt image rather than relying on a stale installed copy.
   - Prefer `pathlib.Path`, explicit return types, and module-level loggers over
     ad hoc path manipulation and `print`.
 - Author Dags with the public Airflow Task SDK (`airflow.sdk`)
-  and use Airflow 3 conventions.
+  and prefer Airflow ≥3.3 conventions.
   - Do not import implementation details from Airflow core.
   - Prefer TaskFlow `@task` functions for the Python operator
     for data processing; this deployment does not use
@@ -121,7 +121,7 @@ test from a freshly rebuilt image rather than relying on a stale installed copy.
 - Use `pymarc` for MARC parsing and writing
 - Treat file-producing tasks as retryable transactions: do not expose
   partial final files, do not overwrite  existing outputs without an
-  explicit requirement, and archive inputs only after output 
+  explicit requirement, and archive inputs only after output
   publication succeeds.
 - Use `run_dir()` for run-scoped intermediate artifacts where appropriate. If
   staged files are atomically renamed into a final directory, the staging and
@@ -204,7 +204,7 @@ Co-authored-by: Codex GPT-5.6-sol <noreply@openai.com>
 Keep the subject focused, put explanatory detail in the body, and place Git
 trailers at the end after a blank line. For Codex-assisted commits, use the
 requested `Co-authored-by` trailer with the actual Codex model name, version,
-and size when it differs from the example. For other agents, use 
+and size when it differs from the example. For other agents, use
 similar formatting; specify the agent's name, and the model name,
 version, and size, as well as the pseudo-email address used by the
 agent.
