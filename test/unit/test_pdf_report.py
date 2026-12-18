@@ -113,6 +113,29 @@ class TestRenderResultsHtml:
         assert "<td>job-1</td><td>OCR_JOB_FAILED</td><td>spa</td>" in html
         assert "<td>N/A</td><td>job-2</td><td>PROCESSING_FAILED</td><td>N/A</td>" in html
 
+    def test_failure_details_include_exception_and_airflow_log_link(self):
+        """Render captured task exceptions with a link to their Airflow logs."""
+        failed = {
+            **published("job-1"),
+            "status": "PROCESSING_FAILED",
+            "error": "One or more processing tasks failed; see failure details.",
+            "failure_details": [
+                {
+                    "task_id": "process_document.await_job_completion",
+                    "exception": "AirflowSensorTimeout: Sensor timed out",
+                    "log_url": "https://airflow.example/task-log",
+                },
+            ],
+        }
+
+        html = self.render([failed])
+
+        assert "AirflowSensorTimeout: Sensor timed out" in html
+        assert (
+            '<ahref="https://airflow.example/task-log">ViewAirflowtasklog</a>'
+            in "".join(html.split())
+        )
+
     def test_skipped_document_language(self):
         """Show N/A when OCR language was not determined for a skipped document."""
         skipped = {
