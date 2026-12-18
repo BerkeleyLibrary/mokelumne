@@ -4,7 +4,7 @@ import logging
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TypedDict
+from typing import TypedDict, cast
 
 from airflow.sdk import Context, LoopDecision, Param, Variable, conf, dag, task, task_group
 from airflow.sdk.exceptions import AirflowFailException, AirflowSkipException
@@ -442,6 +442,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
             """Return a recorded status, leaving failures for run-level reconciliation."""
 
             group_id = ti.task_id.rsplit(".", 1)[0]
+            failure_details = _pull_document_failure_details(ti, group_id)
             for task_id in (
                 "publish_pdf",
                 "validate_pdf",
@@ -454,7 +455,6 @@ def pdf_creation(): # pylint: disable=too-many-locals
                     map_indexes=ti.map_index,
                 )
                 if status is not None:
-                    failure_details = _pull_document_failure_details(ti, group_id)
                     language = ti.xcom_pull(
                         task_ids=f"{group_id}.determine_language",
                         key="return_value",
@@ -466,7 +466,6 @@ def pdf_creation(): # pylint: disable=too-many-locals
                         "failure_details": failure_details,
                     }
 
-            failure_details = _pull_document_failure_details(ti, group_id)
             if not failure_details:
                 return None
 

@@ -212,11 +212,11 @@ def test_return_document_status_recovers_status_and_language(
     failure_task_ids = DOCUMENT_PROCESSING_TASK_IDS
 
     ti.xcom_pull.side_effect = [
+        *([None] * len(failure_task_ids)),
         *(
             recorded_status if task_id == status_task else None
             for task_id in task_ids[:task_ids.index(status_task) + 1]
         ),
-        *([None] * len(failure_task_ids)),
         language,
     ]
 
@@ -230,18 +230,18 @@ def test_return_document_status_recovers_status_and_language(
         *(
             call(
                 task_ids=f"process_document.{task_id}",
-                key="document_status",
-                map_indexes=2,
-            )
-            for task_id in task_ids[:task_ids.index(status_task) + 1]
-        ),
-        *(
-            call(
-                task_ids=f"process_document.{task_id}",
                 key="failure_details",
                 map_indexes=2,
             )
             for task_id in failure_task_ids
+        ),
+        *(
+            call(
+                task_ids=f"process_document.{task_id}",
+                key="document_status",
+                map_indexes=2,
+            )
+            for task_id in task_ids[:task_ids.index(status_task) + 1]
         ),
         call(
             task_ids="process_document.determine_language",
