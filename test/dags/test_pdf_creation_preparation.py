@@ -3,6 +3,7 @@
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
@@ -33,6 +34,7 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
 
     task_function("check_if_processed")(document, str(destination), Mock())
     workspace = task_function("prepare_workspace")(document, str(tmp_path / "run"))
+    assert Path(workspace) == tmp_path / "run" / "document"
     file_list = task_function("prepare_images")(document, workspace, 200)
 
     payload = {
@@ -68,8 +70,10 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
     )
 
     other_document = {"source": "/source/other", "output": "other.pdf"}
+    manifest = tmp_path / "manifest.txt"
+    manifest.write_text("document\nother\n", encoding="utf-8")
     available = DAG.get_task("fetch_ocr_languages").python_callable(
-        [document, other_document], str(destination),
+        {"path": str(manifest), "document_count": 2}, str(tmp_path), str(destination),
     )
     submit = SubmitOcrJobOperator(
         task_id="submit", document=document,
@@ -86,7 +90,7 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
         dag_id="pdf_creation", run_id="test_run",
         task_id="process_document.submit_ocr_job", map_index=1,
     )
-    job = submit.execute({"ti": ti})
+    job = submit.execute({"ti": ti, "loop": SimpleNamespace(index=2)})
     assert job == {
         **payload,
         "estimated_processing_seconds": 120.0,
@@ -105,7 +109,7 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
     assert json.loads(request.body) == {
         "filelist": file_list,
         "languages": ["eng", "fra"],
-        "correlation_id": "test/pdf_creation/test_run/process_document.submit_ocr_job/1",
+        "correlation_id": "test/pdf_creation/test_run/process_document.submit_ocr_job/1/iteration-2",
     }
 
     image_path = Path(workspace) / "00000001.tif"
@@ -124,21 +128,16 @@ def test_prepare_and_submit_new_document(tmp_path: Path, monkeypatch) -> None:
     assert sensor.timeout == 180.0
 
 
-@pytest.mark.parametrize("existing_outputs", [(), ("existing.pdf",)], ids=["empty", "all-skipped"])
-def test_fetch_ocr_languages_skips_without_pending_documents(
-    tmp_path: Path, monkeypatch, existing_outputs: tuple[str, ...],
-) -> None:
-    """Avoid contacting Quiabo for an empty run or a run with all PDFs already present."""
+def test_fetch_ocr_languages_skips_lookup_without_pending_documents(tmp_path: Path, monkeypatch) -> None:
+    """Allow every mapped document to record its skip without contacting Quiabo."""
     lookup = Mock()
     monkeypatch.setattr("mokelumne.util.pdf_utils.get_ocr_languages", lookup)
-    documents = []
-    for filename in existing_outputs:
-        (tmp_path / filename).touch()
-        documents.append({"source": "/source/existing", "output": filename})
+    manifest = tmp_path / "manifest.txt"
+    manifest.write_text("existing\n", encoding="utf-8")
+    (tmp_path / "existing.pdf").touch()
 
     fetch = DAG.get_task("fetch_ocr_languages").python_callable
-    with pytest.raises(AirflowSkipException, match="No documents need OCR"):
-        fetch(documents, str(tmp_path))
+    assert fetch({"path": str(manifest), "document_count": 1}, str(tmp_path), str(tmp_path)) == []
     lookup.assert_not_called()
 
 
@@ -200,7 +199,7 @@ def test_return_document_status_recovers_status_and_language(
     """Retrieve the status and language for the same mapped document."""
     document = {"source": "/source/document", "output": "document.pdf"}
     recorded_status = {"document": document, "status": status}
-    ti = Mock(map_index=2)
+    ti = Mock(map_index=2, task_id="process_document.return_document_status")
 
     task_ids = (
         "publish_pdf",
@@ -251,7 +250,7 @@ def test_return_document_status_without_recorded_status(
 ) -> None:
     """Preserve the language when processing ends without a recorded status."""
     document = {"source": "/source/document", "output": "document.pdf"}
-    ti = Mock(map_index=2)
+    ti = Mock(map_index=2, task_id="process_document.return_document_status")
     ti.xcom_pull.side_effect = [language, None, None, None, None]
 
     result = task_function("return_document_status")(document, ti)

@@ -1,23 +1,62 @@
 """DAG for creating searchable PDFs from directories of source images."""
 
-import json
 import logging
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TypedDict, cast
 
-from airflow.sdk import TaskInstance, Variable, dag, task, task_group
+from airflow.sdk import LoopDecision, Param, Variable, conf, dag, task, task_group
 from airflow.sdk.exceptions import AirflowFailException, AirflowSkipException
+from airflow.sdk.execution_time.loop import LoopContextAccessor
+from airflow.sdk.types import TaskInstance
 
 from mokelumne.plugins.static_files.helpers import static_files_run_dir
 from mokelumne.util import params, pdf_report, pdf_utils, storage
 from mokelumne.util.file_transfer import build_volume_path
-from mokelumne.util.pdf_creation_cleanup_utils import remove_run_directory, validate_cleanup_directory
+from mokelumne.util.pdf_creation_cleanup_utils import (
+    remove_run_directory,
+    validate_cleanup_directory,
+)
 
 logger = logging.getLogger(__name__)
 
 sf_var = Variable.get("expose_pdf_creation_e2e_fixtures", default=False)
 SHOW_FIXTURES = str(sf_var).strip().lower() in {"true", "1", "t", "y", "yes"}
 VALID_PDF_VOLUMES = storage.get_assets_volumes(include_fixtures=SHOW_FIXTURES)
+
+MAX_BATCH_ITERATIONS = int(
+    Variable.get("pdf_creation_max_batch_iterations", default=10_000)
+)
+MAX_BATCH_SIZE = int(
+    Variable.get("pdf_creation_max_batch_size", default=1_000)
+)
+
+
+class Manifest(TypedDict):
+    """Location and size of the immutable discovery result."""
+
+    path: str
+    document_count: int
+
+
+class BatchCursor(TypedDict):
+    """Position of the manifest reader at the end of a batch."""
+
+    next_offset: int
+    at_end: bool
+
+
+def manifest_complete(*, loop: LoopContextAccessor) -> LoopDecision:
+    """Stop the Task Loop when its completed batch reached the end of the manifest.
+
+    :param Any loop: Airflow context for the current loop iteration.
+    :returns: The gate's decision and its explanation.
+    :rtype: LoopDecision
+    """
+    if loop.result["at_end"]:
+        return LoopDecision(stop=True, reason="Reached the end of the manifest")
+    return LoopDecision(stop=False, reason="More documents remain in the manifest")
 
 
 @dag(
@@ -46,7 +85,7 @@ VALID_PDF_VOLUMES = storage.get_assets_volumes(include_fixtures=SHOW_FIXTURES)
             "pdf_creation_destination_volume_",
             default=VALID_PDF_VOLUMES[1],
             type="string",
-            title="Destintation volume",
+            title="Destination volume",
             description="Destination volume where the generated PDFs will be saved.",
             enum=VALID_PDF_VOLUMES,
         ),
@@ -76,6 +115,7 @@ VALID_PDF_VOLUMES = storage.get_assets_volumes(include_fixtures=SHOW_FIXTURES)
             type="boolean",
             title="Cleanup scratch directory after run?",
             description="If true, the scratch directory will be deleted after a successful run.",
+            section="Advanced Configuration",
         ),
         "timeout_scaling_factor": params.configurable_param(
             "pdf_creation_timeout_scaling_factor_",
@@ -87,6 +127,7 @@ VALID_PDF_VOLUMES = storage.get_assets_volumes(include_fixtures=SHOW_FIXTURES)
                 "Multiplier applied to the estimated OCR processing time "
                 "to determine how long to wait for a job to complete."
             ),
+            section="Advanced Configuration",
         ),
         "max_resolution": params.configurable_param(
             "pdf_creation_max_resolution_",
@@ -99,6 +140,17 @@ VALID_PDF_VOLUMES = storage.get_assets_volumes(include_fixtures=SHOW_FIXTURES)
                 "Maximum image resolution in DPI. Images above this "
                 "resolution will be downsampled."
             ),
+            section="Advanced Configuration",
+        ),
+        "batch_size": params.configurable_param(
+            "pdf_creation_batch_size_",
+            default=25,
+            type="integer",
+            minimum=1,
+            maximum=MAX_BATCH_SIZE,
+            title="Documents per batch",
+            description="Maximum number of documents to process in each loop iteration.",
+            section="Advanced Configuration",
         ),
     },
 )
@@ -112,40 +164,58 @@ def pdf_creation(): # pylint: disable=too-many-locals
 
     @task
     def validate_inputs(source: str, destination: str) -> None:
-        """Validate source, destination, and source directory structure."""
+        """Validate the source, destination, and scratch directories."""
         source_path = Path(source)
         destination_path = Path(destination)
         scratch_base = Path(Variable.get("pdf_creation_scratch_base"))
 
         storage.validate_path(path=source_path, kind="source")
         storage.validate_path(path=destination_path, kind="destination")
-        pdf_utils.validate_source_structure(source_path)
         storage.validate_path(path=scratch_base, kind="run base")
 
     @task
     def prepare_run_directory(run_id: str) -> str:
         """Create and return the scratch directory for this Dag run."""
-        scratch_base = Variable.get("pdf_creation_scratch_base")
-
+        scratch_base = str(Path(Variable.get("pdf_creation_scratch_base")).resolve())
         run_path = storage.run_dir(run_id, base_dir=scratch_base)
-
+        if not validate_cleanup_directory(str(run_path), scratch_base, run_id):
+            raise FileNotFoundError(f"Run scratch directory does not exist: {run_path}")
         return str(run_path)
 
-    @task
-    def discover_documents(source: str) -> list[pdf_utils.DocumentWorkItem]:
-        """Discover document directories and build work items."""
+    @task(multiple_outputs=False)
+    def discover_documents(source: str, run_path: str, batch_size: int) -> Manifest:
+        """Create or reuse the run's ordered manifest and validate the batch configuration."""
+        batch_limit = min(MAX_BATCH_SIZE, conf.getint("core", "max_map_length"))
+        if not 1 <= batch_size <= batch_limit:
+            raise AirflowFailException(
+                f"Documents per batch must be between 1 and {batch_limit:,}."
+            )
+
         source_path = Path(source)
-
-        return pdf_utils.discover_documents(source_path)
+        manifest_path = Path(run_path) / "manifest.txt"
+        if not storage.regular_file_exists(manifest_path):
+            pdf_utils.validate_source_structure(source_path)
+            documents = pdf_utils.discover_documents(source_path)
+            storage.write_directory_manifest(
+                manifest_path, source_path, (Path(item["source"]).name for item in documents),
+            )
+        else:
+            documents, _, _ = storage.read_directory_manifest(manifest_path, source_path)
+        total_documents = len(documents)
+        if total_documents > batch_size * MAX_BATCH_ITERATIONS:
+            raise AirflowFailException(
+                f"The manifest lists {total_documents:,} documents, which exceeds "
+                f"{MAX_BATCH_ITERATIONS:,} iterations at {batch_size:,} documents per batch."
+            )
+        return {"path": str(manifest_path), "document_count": total_documents}
 
     @task
-    def fetch_ocr_languages(
-        documents: list[pdf_utils.DocumentWorkItem], destination: str,
-    ) -> list[str]:
+    def fetch_ocr_languages(manifest: Manifest, source: str, destination: str) -> list[str]:
         """Fetch one language list for the run when any document needs OCR."""
+        documents, _, _ = storage.read_directory_manifest(Path(manifest["path"]), Path(source))
         destination_path = Path(destination)
-        if all((destination_path / document["output"]).is_file() for document in documents):
-            raise AirflowSkipException("No documents need OCR.")
+        if all((destination_path / f"{document.name}.pdf").is_file() for document in documents):
+            return []
         return pdf_utils.get_ocr_languages()
 
     @task_group
@@ -178,7 +248,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
                         document=document,
                         status=pdf_utils.DocumentStatus.PDF_ALREADY_EXISTS,
                         output_path=existing_filepath,
-                    )
+                    ) # pyright: ignore[reportArgumentType]
                 )
                 raise AirflowSkipException(
                     f"Skipping document because output PDF already exists: {existing_filepath}"
@@ -231,7 +301,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
                         status=pdf_utils.DocumentStatus.ERROR_OCR_JOB_UNSUCCESSFUL,
                         job_id=job_id,
                         error=errmsg,
-                    )
+                    )  # pyright: ignore[reportArgumentType]
                 )
                 raise AirflowFailException(errmsg)
 
@@ -255,7 +325,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
                         date_done=job["date_done"],
                         output_path=output_path,
                         error=errmsg,
-                    )
+                    ) # pyright: ignore[reportArgumentType]
                 )
                 raise AirflowFailException(errmsg)
 
@@ -284,7 +354,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
                         date_done=job["date_done"],
                         output_path=output_path,
                         error=str(e),
-                    )
+                    ) # pyright: ignore[reportArgumentType]
                 )
                 raise AirflowFailException(e)
 
@@ -296,7 +366,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
                     job_id=job.get("id", "UNKNOWN"),
                     date_done=job["date_done"],
                     output_path=published_path,
-                )
+                ) # pyright: ignore[reportArgumentType]
             )
             return document
 
@@ -308,20 +378,21 @@ def pdf_creation(): # pylint: disable=too-many-locals
             """Return a standardized pdf_utils.DocumentStatus summary for the doc
             Handles skips, exceptions, and success-cases."""
 
+            group_id = ti.task_id.rsplit(".", 1)[0]
             language = ti.xcom_pull(
-                task_ids="process_document.determine_language",
+                task_ids=f"{group_id}.determine_language",
                 key="return_value",
                 map_indexes=ti.map_index,
             )
 
             for task_id in (
-                "process_document.publish_pdf",
-                "process_document.validate_pdf",
-                "process_document.check_job_status",
-                "process_document.check_if_processed",
+                "publish_pdf",
+                "validate_pdf",
+                "check_job_status",
+                "check_if_processed",
             ):
                 status = ti.xcom_pull(
-                    task_ids=task_id,
+                    task_ids=f"{group_id}.{task_id}",
                     key="document_status",
                     map_indexes=ti.map_index,
                 )
@@ -378,57 +449,93 @@ def pdf_creation(): # pylint: disable=too-many-locals
 
         return document_status
 
+    @task_group(prefix_group_id=False)
+    def process_batch(
+        manifest: Manifest, source: str, run_path: str, destination: str,
+        available_languages: list[str],
+    ) -> None:
+        """Read and process one batch of documents from the manifest."""
+
+        @task
+        def read_batch(
+            manifest: Manifest, source: str, batch_size: int, ti: TaskInstance,
+            *, loop: LoopContextAccessor,
+        ) -> list[pdf_utils.DocumentWorkItem]:
+            """Read enough entries to expand the mapped document group for this iteration."""
+            offset = 0 if loop.index == 1 else loop.previous["next_offset"]
+            paths, next_offset, at_end = storage.read_directory_manifest(
+                Path(manifest["path"]), Path(source), offset=offset, limit=batch_size,
+            )
+            cursor: BatchCursor = {"next_offset": next_offset, "at_end": at_end}
+            ti.xcom_push(key="cursor", value=cursor)
+            return [{"source": str(path), "output": f"{path.name}.pdf"} for path in paths]
+
+        @task(trigger_rule="all_done", multiple_outputs=False)
+        def finish_batch(cursor: BatchCursor) -> BatchCursor:
+            """Return the cursor after document processing has reached terminal states."""
+            return cursor
+
+        documents = read_batch(
+            manifest, source, batch_size="{{ params.batch_size }}",  # type: ignore[arg-type]
+        )
+        outcomes = process_document.partial(
+            run_path=run_path, destination=destination, available_languages=available_languages,
+        ).expand(document=documents)
+        outcomes >> finish_batch(documents["cursor"])  # type: ignore[index]
+
     @task
-    def generate_summary(
-        results: list[dict],
+    def generate_summary(  # pylint: disable=too-many-arguments
+        results: Iterable[dict | None],
+        *,
+        manifest: Manifest,
         source: str,
         destination: str,
         language: str,
         dag_id: str,
         run_id: str,
-    ) -> str:
-        """Write index.html summarizing published and failed jobs; return its directory."""
-
-        results = pdf_utils.normalize_results(results)
+    ) -> int:
+        """Write the run's HTML summary and return its failed-document count."""
+        documents, _, _ = storage.read_directory_manifest(Path(manifest["path"]), Path(source))
+        if len(documents) != manifest["document_count"]:
+            raise AirflowFailException("The document manifest changed during the run.")
+        outcomes = {
+            result["document"]["source"]: result for result in results if result is not None
+        }
+        ordered_results: list[pdf_report.JobResult] = [
+            cast(pdf_report.JobResult, outcomes.get(str(document)) or {
+                "job_id": None,
+                "status": pdf_utils.DocumentStatus.ERROR_PROCESSING,
+                "output_path": None,
+                "date_done": None,
+                "error": f"No processing status was recorded for {document.name}.",
+                "language": None,
+            })
+            for document in documents
+        ]
 
         html = pdf_report.render_results_html(
             source=source,
             destination=destination,
             language=language,
-            results=results or [],
+            results=ordered_results,
         )
 
         output_dir = static_files_run_dir(dag_id, run_id)
         (output_dir / "index.html").write_text(html, encoding="utf-8")
-        return str(output_dir)
+        return sum(
+            result["status"] not in {
+                pdf_utils.DocumentStatus.PUBLISHED, pdf_utils.DocumentStatus.PDF_ALREADY_EXISTS,
+            }
+            for result in ordered_results
+        )
 
     @task
-    def check_for_errors(results) -> None:
-        """Mark success/failure based on job results
-
-        A run is successful iff at least one document was discovered and none failed.
-        Skipped documents are considered acceptable.
-        """
-
-        results = pdf_utils.normalize_results(results)
-
-        if not results:
-            raise AirflowFailException("No documents were discovered.")
-
-        errors = [
-            r for r in results if r["status"] not in {
-                pdf_utils.DocumentStatus.PDF_ALREADY_EXISTS,
-                pdf_utils.DocumentStatus.PUBLISHED
-            }
-        ]
-        if errors:
+    def check_for_errors(failed_document_count: int) -> None:
+        """Fail the run if summary generation has recorded any document errors."""
+        if failed_document_count:
             raise AirflowFailException(
-                json.dumps(
-                    {
-                        "message": "Some documents failed to publish",
-                        "unpublished": errors,
-                    }, indent=2,
-                )
+                f"{failed_document_count:,} document(s) failed to publish. "
+                "See the PDF creation report."
             )
 
     @task.run_if(
@@ -455,27 +562,28 @@ def pdf_creation(): # pylint: disable=too-many-locals
         source=source_path,
         destination=destination_path,
     )
-    run_path = prepare_run_directory()
-    documents = discover_documents(source=source_path)
-    validation >> run_path >> documents
+    run_path = prepare_run_directory(run_id="{{ run_id }}")
+    manifest = discover_documents(source_path, run_path, batch_size="{{ params.batch_size }}")
+    validation >> run_path
 
-    document_results = process_document.partial(
+    batches = process_batch.partial(
+        manifest=manifest,
+        source=source_path,
         run_path=run_path,
         destination=destination_path,
-        available_languages=fetch_ocr_languages(documents, destination_path),
-    ).expand(document=documents)
+        available_languages=fetch_ocr_languages(manifest, source_path, destination_path),
+    ).loop(max_iterations=MAX_BATCH_ITERATIONS, until=manifest_complete)
 
-    (
-        generate_summary(
-            results=document_results,
-            source=source_path,
-            destination=destination_path,
-            language="{{ params.language }}",
-            dag_id="{{ dag.dag_id }}",
-        )
-        >> check_for_errors(document_results)
-        >> cleanup_run(run_path, run_id="{{ run_id }}")
+    failures = generate_summary(
+        results=batches["process_document"]["return_document_status"].output,
+        manifest=manifest,
+        source=source_path,
+        destination=destination_path,
+        language="{{ params.language }}",
+        dag_id="{{ dag.dag_id }}",
+        run_id="{{ run_id }}",
     )
+    check_for_errors(failures) >> cleanup_run(run_path, run_id="{{ run_id }}")
 
 
 
