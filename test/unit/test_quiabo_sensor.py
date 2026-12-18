@@ -1,10 +1,11 @@
 """Test Quiabo job completion and runtime polling configuration."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
 
 import pytest
 from airflow.sdk import DAG
+from airflow.sdk.exceptions import AirflowSensorTimeout
 
 from mokelumne.util.pdf_utils import OcrJobSensor
 
@@ -144,3 +145,42 @@ def test_sensor_polls_until_job_finishes(monkeypatch) -> None:
     assert [request.url for request in sent_requests] == [
         "http://quiabo.test/jobs/job-123", "http://quiabo.test/jobs/job-123",
     ]
+
+@pytest.mark.parametrize(
+    ("started_at", "timeout_phase"),
+    [
+        ("2026-12-18T10:04:00+00:00", None),
+        ("2026-12-18T10:06:00+00:00", "queue"),
+        (None, "queue"),
+        ("2026-12-18T10:00:00+00:00", "processing"),
+    ],
+)
+def test_service_deadline_at_poll_time(monkeypatch, started_at, timeout_phase):
+    """Use the reported worker start even when the poll happens after the queue deadline."""
+    now = Mock(wraps=datetime)
+    now.now.return_value = datetime(2026, 12, 18, 10, 6, tzinfo=timezone.utc)
+    monkeypatch.setattr("mokelumne.util.pdf_utils.datetime", now)
+    sensor = OcrJobSensor(task_id="poll", job={}, document={}, queue_wait_budget_seconds=300)
+    response = Mock()
+    response.json.return_value = {
+        "status": "PENDING",
+        "submitted_at": "2026-12-18T10:00:00+00:00",
+        "started_at": started_at,
+        "estimated_processing_seconds": 120,
+    }
+    if timeout_phase:
+        with pytest.raises(AirflowSensorTimeout, match=timeout_phase):
+            sensor.check_job_deadline(response)
+    else:
+        assert not sensor.check_job_deadline(response)
+
+    response.json.return_value["status"] = "SUCCESS"
+    assert sensor.check_job_deadline(response).is_done
+
+
+def test_service_deadline_accepts_legacy_status():
+    """Defer to the existing sensor timeout when service timing is missing."""
+    sensor = OcrJobSensor(task_id="poll", job={}, document={})
+    response = Mock()
+    response.json.return_value = {"status": "PENDING"}
+    assert not sensor.check_job_deadline(response)

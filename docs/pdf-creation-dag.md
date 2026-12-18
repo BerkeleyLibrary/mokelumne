@@ -136,7 +136,7 @@ See `process_document` references above.
 
 ### OCR job timeout and polling
 
-Quiabo returns an `estimated_completion_at` timestamp when an OCR job is submitted. Mokelumne uses this timestamp to calculate the estimated processing duration for each document. The estimate does not include queue wait time.
+Mokelumne prefers Quiabo’s `estimated_processing_seconds` and derives the duration from `estimated_completion_at` for older Quiabo versions. The estimate covers OCR processing.
 
 The PDF Creation Dag combines a processing-time multiplier with a separate queue-wait allowance:
 
@@ -145,7 +145,7 @@ The PDF Creation Dag combines a processing-time multiplier with a separate queue
 | `timeout_scaling_factor` | `1.5` | `1.0` | Multiplier applied to the estimated OCR processing duration before adding the queue-wait budget. |
 | `queue_wait_budget_seconds` | `600` | `0` | Additional seconds added to the scaled processing estimate to allow the job to wait in Quiabo's queue. |
 
-The sensor timeout is `estimated_processing_seconds * timeout_scaling_factor + queue_wait_budget_seconds`. For example, an estimated processing duration of 120 seconds with the defaults produces a 780-second timeout: 180 seconds for scaled processing plus 600 seconds for queue wait.
+When Quiabo provides job timestamps, the sensor applies the queue budget from submission and the scaled processing budget from the first worker start. It accepts terminal job results returned by a poll. The overall sensor timeout and the fallback for older Quiabo versions use `estimated_processing_seconds * timeout_scaling_factor + queue_wait_budget_seconds`. For example, an estimated processing duration of 120 seconds with the defaults produces a 780-second timeout: 180 seconds for scaled processing plus 600 seconds for queue wait.
 
 The initial 600-second budget is based on the staging artifacts: among the 30 sensor timeouts, queue wait had a median of about 592 seconds and a maximum of about 901 seconds. However, the existing processing allowance already covered part of each job's total elapsed time. Reconstructing the additional time needed beyond the existing timeout gave a maximum of about 494 seconds, so 600 seconds adds roughly 106 seconds of margin for the observed jobs.
 
