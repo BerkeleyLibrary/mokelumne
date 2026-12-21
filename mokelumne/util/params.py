@@ -1,34 +1,27 @@
 """Helpers for working with Airflow Param objects"""
 
+import json
+import os
 from typing import Any
 
-from airflow.sdk import Param, Variable
+from airflow.sdk import Param
 
 
 def configurable_param(prefix: str, **kwargs: Any) -> Param:
     """
-    Returns a Param whose title, description, and default can be overridden by Airflow Variables
+    Read Param overrides directly from the environment without querying Airflow.
 
-    Given a prefix "foo_", the returned param can be overridden as follows:
-    - Var=foo_title         -> overrides the title (literal string)
-    - Var=foo_description   -> overrides the description (literal string)
-    - Var=foo_default       -> overrides the default value (deserialized JSON)
-
-    The default value is coerced via JSON deserialization. This is flexible but means that string
-    values must be encoded and enclosed in double-quotes (e.g. `default="The \"staging\" default"`).
-
-    Recall that Airflow Variables can be set via the environment. In the example above, you could override
-    the title by setting `AIRFLOW_VAR_FOO_TITLE`.
+    For prefix ``foo_``, set ``MOKELUMNE_PARAM_FOO_TITLE`` and
+    ``MOKELUMNE_PARAM_FOO_DESCRIPTION`` as plain text and ``MOKELUMNE_PARAM_FOO_DEFAULT``
+    as JSON. A JSON null leaves the original default unchanged.
     """
+    env_prefix = f"MOKELUMNE_PARAM_{prefix.upper()}"
+    for field in ("title", "description"):
+        if (value := os.getenv(f"{env_prefix}{field.upper()}")) is not None:
+            kwargs[field] = value
 
-    if (title := Variable.get(f"{prefix}title", default=None)) is not None:
-        kwargs["title"] = title
-
-    if (description := Variable.get(f"{prefix}description", default=None)) is not None:
-        kwargs["description"] = description
-
-    if (default := Variable.get(f"{prefix}default", default=None, deserialize_json=True)) is not None:
-        kwargs["default"] = default
+    if (raw_default := os.getenv(f"{env_prefix}DEFAULT")) is not None:
+        if (default := json.loads(raw_default)) is not None:
+            kwargs["default"] = default
 
     return Param(**kwargs)
-

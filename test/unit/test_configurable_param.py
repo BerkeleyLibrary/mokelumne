@@ -1,10 +1,11 @@
 """Tests for environment-configured Airflow Params."""
 
 import json
+from unittest.mock import patch
 
 import pytest
 
-from airflow.sdk import Param
+from airflow.sdk import Param, Variable
 
 from mokelumne.util.params import configurable_param
 
@@ -40,19 +41,22 @@ def number_param_args():
     }
 
 
-def test_no_overrides(string_param_args):
+def test_no_overrides(monkeypatch, string_param_args):
     """Preserve Param string_param_args, metadata, and validation options."""
 
-    param = configurable_param('test_prefix_', **string_param_args)
+    monkeypatch.setenv("AIRFLOW_VAR_TEST_PREFIX_TITLE", "Ignored")
+    with patch.object(Variable, "get") as get_variable:
+        param = configurable_param("test_prefix_", **string_param_args)
+    get_variable.assert_not_called()
     expected = Param(**string_param_args)
     assert param.dump() == expected.dump()
 
 
 def test_overrides_title(monkeypatch, string_param_args):
-    """Override title via Airflow variable and assert only that changed"""
+    """Override title via environment variable and assert only that changed"""
 
     monkeypatch.setenv(
-        "AIRFLOW_VAR_TEST_PREFIX_TITLE",
+        "MOKELUMNE_PARAM_TEST_PREFIX_TITLE",
         title := "Overrides the title"
     )
 
@@ -62,10 +66,10 @@ def test_overrides_title(monkeypatch, string_param_args):
 
 
 def test_overrides_description(monkeypatch, string_param_args):
-    """Override description via Airflow variable and assert only that changed"""
+    """Override description via environment variable and assert only that changed"""
 
     monkeypatch.setenv(
-        "AIRFLOW_VAR_TEST_PREFIX_DESCRIPTION",
+        "MOKELUMNE_PARAM_TEST_PREFIX_DESCRIPTION",
         description := "The description has been overridden"
     )
 
@@ -78,7 +82,7 @@ def test_overrides_string_default(monkeypatch, string_param_args):
     """Override default for a string-type parameter"""
 
     monkeypatch.setenv(
-        "AIRFLOW_VAR_TEST_PREFIX_DEFAULT",
+        "MOKELUMNE_PARAM_TEST_PREFIX_DEFAULT",
         json.dumps(default := "The default is overridden")
     )
 
@@ -91,7 +95,7 @@ def test_overrides_integer_default(monkeypatch, int_param_args):
     """Override default for an integer-type parameter"""
 
     monkeypatch.setenv(
-        "AIRFLOW_VAR_TEST_PREFIX_DEFAULT",
+        "MOKELUMNE_PARAM_TEST_PREFIX_DEFAULT",
         json.dumps(default := 55)
     )
 
@@ -104,7 +108,7 @@ def test_overrides_float_default(monkeypatch, number_param_args):
     """Override the default for a float-type parameter"""
 
     monkeypatch.setenv(
-        "AIRFLOW_VAR_TEST_PREFIX_DEFAULT",
+        "MOKELUMNE_PARAM_TEST_PREFIX_DEFAULT",
         json.dumps(default := 5.5)
     )
 
