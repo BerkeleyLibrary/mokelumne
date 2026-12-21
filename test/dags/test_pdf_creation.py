@@ -355,11 +355,13 @@ class TestPDFCreationDag:
             check_for_errors(2)
 
     def test_summary_follows_document_statuses(self):
-        """Render collected document statuses before the final error check."""
-        assert "manifest_complete" in (
-            DAG.get_task("generate_summary").upstream_task_ids
-        )
-        assert "generate_summary" in DAG.get_task("check_for_errors").upstream_task_ids
+        """Write the summary after a failed loop and preserve the failed run state."""
+        summary = DAG.get_task("generate_summary")
+        assert summary.trigger_rule == "all_done"
+        assert "manifest_complete" in summary.upstream_task_ids
+        error_check = DAG.get_task("check_for_errors")
+        assert error_check.trigger_rule == "all_success"
+        assert {"generate_summary", "manifest_complete"} <= error_check.upstream_task_ids
 
     def test_generate_summary_writes_index_html(self, monkeypatch, tmp_path):
         """Render published and failed document statuses to the run's index page."""
