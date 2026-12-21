@@ -5,13 +5,24 @@ from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypedDict, cast
+from urllib.parse import quote
 
-from airflow.sdk import Context, LoopDecision, Param, Variable, conf, dag, task, task_group
+from airflow.providers.smtp.operators.smtp import EmailOperator
+from airflow.sdk import (
+    Context,
+    LoopDecision,
+    Variable,
+    conf,
+    dag,
+    get_current_context,
+    task,
+    task_group,
+)
 from airflow.sdk.exceptions import AirflowFailException, AirflowSkipException
 from airflow.sdk.execution_time.loop import LoopContextAccessor
 from airflow.sdk.types import TaskInstance
 
-from mokelumne.plugins.static_files.helpers import static_files_run_dir
+from mokelumne.plugins.static_files.helpers import static_files_run_dir, static_path_to_url
 from mokelumne.util import params, pdf_report, pdf_utils, storage
 from mokelumne.util.file_transfer import build_volume_path
 from mokelumne.util.pdf_creation_cleanup_utils import (
@@ -219,6 +230,13 @@ def manifest_complete(*, loop: LoopContextAccessor) -> LoopDecision:
             title="Documents per batch",
             description="Maximum number of documents to process in each loop iteration.",
             section="Advanced Configuration",
+        ),
+        "email": params.configurable_param(
+            "pdf_creation_email_",
+            type="string",
+            format="idn-email",
+            title="Email address",
+            description="Email address to notify when PDF creation completes.",
         ),
     },
 )
@@ -578,7 +596,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
         ).expand(document=documents)
         outcomes >> finish_batch(documents["cursor"])  # type: ignore[index]
 
-    @task
+    @task(multiple_outputs=True)
     def generate_summary(  # pylint: disable=too-many-arguments
         results: Iterable[dict | None] | None,
         *,
@@ -589,8 +607,8 @@ def pdf_creation(): # pylint: disable=too-many-locals
         language: str,
         dag_id: str,
         run_id: str,
-    ) -> int:
-        """Write the run's HTML summary and return its failed-document count."""
+    ) -> pdf_report.ResultCounts:
+        """Write the run's HTML summary and return document outcome counts."""
         documents, _, _ = storage.read_directory_manifest(Path(manifest["path"]), Path(source))
         if len(documents) != manifest["document_count"]:
             raise AirflowFailException("The document manifest changed during the run.")
@@ -642,12 +660,8 @@ def pdf_creation(): # pylint: disable=too-many-locals
 
         output_dir = static_files_run_dir(dag_id, run_id)
         (output_dir / "index.html").write_text(html, encoding="utf-8")
-        return sum(
-            result["status"] not in {
-                pdf_utils.DocumentStatus.PUBLISHED, pdf_utils.DocumentStatus.PDF_ALREADY_EXISTS,
-            }
-            for result in report_results_by_source.values()
-        )
+
+        return pdf_report.count_results(report_results_by_source.values())
 
     @task
     def check_for_errors(failed_document_count: int) -> None:
@@ -667,6 +681,45 @@ def pdf_creation(): # pylint: disable=too-many-locals
         """Delete the scratch directory for this Dag run when enabled."""
         if validate_cleanup_directory(scratch_path, Variable.get("pdf_creation_scratch_base"), run_id):
             remove_run_directory(scratch_path)
+
+    @task(trigger_rule="all_done")
+    def prepare_email() -> str:
+        """Prepare a completion email even when PDF creation fails."""
+        context = get_current_context()
+        ti = context["ti"]
+        run_params = context["params"]
+        source = ti.xcom_pull(task_ids="build_path")
+        destination = ti.xcom_pull(task_ids="build_path__1")
+
+        if source is None:
+            source = str(
+                Path(run_params["source_volume"]) / run_params["source_subdirectory"]
+            )
+
+        if destination is None:
+            destination = str(
+                Path(run_params["destination_volume"]) / run_params["destination_subdirectory"]
+            )
+
+        counts = ti.xcom_pull(task_ids="generate_summary")
+
+        if counts is not None:
+            report_path = (
+                static_files_run_dir(ti.dag_id, ti.run_id) / "index.html"
+            )
+            report_url = static_path_to_url(report_path)
+        else:
+            base_url = conf.get("api", "base_url").rstrip("/")
+            dag_id = quote(ti.dag_id, safe="")
+            run_id = quote(ti.run_id, safe="")
+            report_url = f"{base_url}/dags/{dag_id}/runs/{run_id}"
+
+        return pdf_report.render_email_html(
+            source=source,
+            destination=destination,
+            counts=counts,
+            report_url=report_url,
+        )
 
     source_path = build_path(
         volume="{{ params.source_volume }}",
@@ -694,7 +747,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
         available_languages=fetch_ocr_languages(manifest, source_path, destination_path),
     ).loop(max_iterations=MAX_BATCH_ITERATIONS, until=manifest_complete)
 
-    failures = generate_summary(
+    summary = generate_summary(
         results=batches["process_document"]["return_document_status"].output,
         submitted_jobs=batches["process_document"]["submit_ocr_job"].output,
         manifest=manifest,
@@ -704,8 +757,21 @@ def pdf_creation(): # pylint: disable=too-many-locals
         dag_id="{{ dag.dag_id }}",
         run_id="{{ run_id }}",
     )
-    check_for_errors(failures) >> cleanup_run(run_path, run_id="{{ run_id }}")
 
+    error_check = check_for_errors(summary["failed"])
+    error_check >> cleanup_run(run_path, run_id="{{ run_id }}")
+
+    email_body = prepare_email()
+    summary >> email_body
+    error_check >> email_body
+
+    EmailOperator(
+        task_id="send_email",
+        to="{{ params.email }}",
+        subject="PDF Creation Results",
+        from_email="lib-noreply@berkeley.edu",
+        html_content=email_body,
+    )
 
 
 pdf_creation()

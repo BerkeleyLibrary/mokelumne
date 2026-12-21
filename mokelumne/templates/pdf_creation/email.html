@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>PDF Creation Results</title>
+</head>
+<body>
+    <h2>PDF Creation Summary</h2>
+
+    <p>Your PDF creation run has finished.</p>
+
+    <p>
+        <strong>Source:</strong> {{ source }}<br>
+        <strong>Destination:</strong> {{ destination }}
+    </p>
+
+    {% if results_available %}
+        <table cellpadding="6" cellspacing="0" border="1">
+            <thead>
+                <tr>
+                    <th scope="col">Document results</th>
+                    <th scope="col">Count</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <th scope="row">Total documents</th>
+                    <td>{{ total }}</td>
+                </tr>
+                <tr>
+                    <th scope="row">Published</th>
+                    <td>{{ published }}</td>
+                </tr>
+                <tr>
+                    <th scope="row">Skipped</th>
+                    <td>{{ skipped }}</td>
+                </tr>
+                <tr>
+                    <th scope="row">Failed</th>
+                    <td>{{ failed }}</td>
+                </tr>
+            </tbody>
+        </table>
+
+        {% if failed %}
+            <p>One or more documents failed to process.</p>
+        {% elif total == 0 %}
+            <p>No documents were processed.</p>
+        {% endif %}
+    {% else %}
+        <p>Document processing results are unavailable.
+           Please review the Dag run for details.</p>
+    {% endif %}
+
+    <p><a href="{{ report_url }}">View results in Mokelumne</a></p>
+
+    <hr>
+    <p>This is an automated notification from Mokelumne.</p>
+</body>
+</html>

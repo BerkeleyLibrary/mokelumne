@@ -39,6 +39,43 @@ class JobResult(TypedDict):
     failure_details: NotRequired[list[FailureDetail]]
 
 
+def categorize_results(
+    results: Iterable[JobResult | None],
+) -> dict[str, list[JobResult]]:
+    """Categorize document results as published, skipped, or failed."""
+    jobs = [job for job in results if job is not None]
+
+    return {
+        "published": [job for job in jobs if job["status"] == PUBLISHED],
+        "skipped": [job for job in jobs if job["status"] == PDF_ALREADY_EXISTS],
+        "failed": [
+            job for job in jobs
+            if job["status"] not in {PUBLISHED, PDF_ALREADY_EXISTS}
+        ],
+    }
+
+
+class ResultCounts(TypedDict):
+    """High-level counts of document processing outcomes."""
+
+    total: int
+    published: int
+    skipped: int
+    failed: int
+
+
+def count_results(results: Iterable[JobResult | None]) -> ResultCounts:
+    """Count published, skipped, and failed documents."""
+    categories = categorize_results(results)
+
+    return {
+        "total": sum(len(jobs) for jobs in categories.values()),
+        "published": len(categories["published"]),
+        "skipped": len(categories["skipped"]),
+        "failed": len(categories["failed"]),
+    }
+
+
 def render_results_html(
     source: str,
     destination: str,
@@ -60,22 +97,44 @@ def render_results_html(
     :returns: The rendered HTML document.
     :rtype: str
     """
-    normalized_results: list[JobResult] = [
-        job for job in results if job is not None
-    ]
-    published = [job for job in normalized_results if job["status"] == PUBLISHED]
-    skipped = [job for job in normalized_results if job["status"] == PDF_ALREADY_EXISTS]
-    failed = [
-        job for job in normalized_results
-        if job["status"] not in {PUBLISHED, PDF_ALREADY_EXISTS}
-    ]
+    categories = categorize_results(results)
+
     return render(
         "pdf_creation/results.html",
         source=source,
         destination=destination,
         language=language,
-        total=len(normalized_results),
-        published=published,
-        skipped=skipped,
-        failed=failed,
+        total=sum(len(jobs) for jobs in categories.values()),
+        **categories,
+    )
+
+
+def render_email_html(
+    source: str,
+    destination: str,
+    counts: ResultCounts | None,
+    report_url: str,
+) -> str:
+    """Render a high-level PDF creation completion email.
+
+    :param source: Source directory for the run.
+    :type source: str
+    :param destination: Destination directory for the run.
+    :type destination: str
+    :param counts: Document outcome counts, or None if results are unavailable.
+    :type counts: ResultCounts | None
+    :param report_url: URL for accessing the run results in Mokelumne.
+    :type report_url: str
+    :returns: The rendered HTML email body.
+    :rtype: str
+    """
+    summary = counts if counts is not None else count_results([])
+
+    return render(
+        "pdf_creation/email.html",
+        source=source,
+        destination=destination,
+        **summary,
+        results_available=counts is not None,
+        report_url=report_url,
     )

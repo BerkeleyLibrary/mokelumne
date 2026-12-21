@@ -53,6 +53,7 @@ def run_pdf_fixture(
                 "destination_subdirectory": destination_subdirectory,
                 "language": language,
                 "max_resolution": 200,
+                "email": "pdf-test@example.com",
             },
         ),
     )

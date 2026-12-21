@@ -91,6 +91,24 @@ summarize_results
 * Runs after all mapped document processing has finished
 * Generate final summary information for the Dag run
 
+#### Completion email notification
+
+When triggering the PDF Creation Dag, provide a valid email address using
+the required `email` parameter (Email address).
+
+A completion notification is sent after summary generation and error checking,
+regardless of whether document processing succeeds or fails. The email contains:
+
+- The source and destination directories.
+- Total, published, skipped, and failed document counts.
+- A link to the generated PDF creation report in Mokelumne.
+
+If the Dag fails before generating a report, the notification indicates that
+document processing results are unavailable and provides a link to the Dag run.
+
+Successful email delivery does not change the failed state of a PDF creation
+run or alter its scratch directory cleanup policy.
+
 ---
 
 ### 4. Make sure that the process does not run as single-threaded. For example, given a set of subdirectories each containing a batch of images and a manifest/filelist to turn into a PDF, use Airflow’s dynamic task mapping to generate a task for each subdirectory.
