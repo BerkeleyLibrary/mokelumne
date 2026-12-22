@@ -4,7 +4,7 @@ import logging
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import NotRequired, TypedDict, cast
 
 from airflow.sdk import Context, LoopDecision, Param, Variable, conf, dag, task, task_group
 from airflow.sdk.exceptions import AirflowFailException, AirflowSkipException
@@ -46,10 +46,12 @@ MAX_BATCH_SIZE = int(
 
 
 class Manifest(TypedDict):
-    """Location and size of the immutable discovery result."""
+    """Locations and sizes of the full and pending discovery manifests."""
 
     path: str
     document_count: int
+    pending_path: NotRequired[str]
+    pending_count: NotRequired[int]
 
 
 class BatchCursor(TypedDict):
@@ -251,8 +253,8 @@ def pdf_creation(): # pylint: disable=too-many-locals
         return str(run_path)
 
     @task(multiple_outputs=False)
-    def discover_documents(source: str, run_path: str, batch_size: int) -> Manifest:
-        """Create or reuse the run's ordered manifest and validate the batch configuration."""
+    def discover_documents(source: str, destination: str, run_path: str, batch_size: int) -> Manifest:
+        """Snapshot the source and pending documents and validate the batch configuration."""
         batch_limit = min(MAX_BATCH_SIZE, conf.getint("core", "max_map_length"))
         if not 1 <= batch_size <= batch_limit:
             raise AirflowFailException(
@@ -263,24 +265,43 @@ def pdf_creation(): # pylint: disable=too-many-locals
         manifest_path = Path(run_path) / "manifest.txt"
         if not storage.regular_file_exists(manifest_path):
             pdf_utils.validate_source_structure(source_path)
-            documents = pdf_utils.discover_documents(source_path)
             storage.write_directory_manifest(
-                manifest_path, source_path, (Path(item["source"]).name for item in documents),
+                manifest_path, source_path,
+                (Path(item["source"]).name for item in pdf_utils.discover_documents(source_path)),
             )
-        else:
-            documents, _, _ = storage.read_directory_manifest(manifest_path, source_path)
-        total_documents = len(documents)
-        if total_documents > batch_size * MAX_BATCH_ITERATIONS:
+        documents, _, _ = storage.read_directory_manifest(manifest_path, source_path)
+
+        pending_path = Path(run_path) / "pending.txt"
+        if not storage.regular_file_exists(pending_path):
+            expected_outputs = {f"{document.name}.pdf" for document in documents}
+            existing_outputs = {
+                path.name for path in Path(destination).iterdir()
+                if path.name in expected_outputs and path.is_file()
+            }
+            pending_outputs = expected_outputs - existing_outputs
+            storage.write_directory_manifest(
+                pending_path, source_path,
+                (document.name for document in documents if f"{document.name}.pdf" in pending_outputs),
+                allow_empty=True,
+            )
+        pending, _, _ = storage.read_directory_manifest(pending_path, source_path, allow_empty=True)
+        if len(pending) > batch_size * MAX_BATCH_ITERATIONS:
             raise AirflowFailException(
-                f"The manifest lists {total_documents:,} documents, which exceeds "
+                f"The manifest lists {len(pending):,} pending documents, which exceeds "
                 f"{MAX_BATCH_ITERATIONS:,} iterations at {batch_size:,} documents per batch."
             )
-        return {"path": str(manifest_path), "document_count": total_documents}
+        return {
+            "path": str(manifest_path), "document_count": len(documents),
+            "pending_path": str(pending_path), "pending_count": len(pending),
+        }
 
     @task
     def fetch_ocr_languages(manifest: Manifest, source: str, destination: str) -> list[str]:
         """Fetch one language list for the run when any document needs OCR."""
-        documents, _, _ = storage.read_directory_manifest(Path(manifest["path"]), Path(source))
+        documents, _, _ = storage.read_directory_manifest(
+            Path(manifest.get("pending_path", manifest["path"])), Path(source),
+            allow_empty=manifest.get("pending_count") == 0,
+        )
         destination_path = Path(destination)
         if all((destination_path / f"{document.name}.pdf").is_file() for document in documents):
             return []
@@ -559,7 +580,8 @@ def pdf_creation(): # pylint: disable=too-many-locals
             """Read enough entries to expand the mapped document group for this iteration."""
             offset = 0 if loop.index == 1 else loop.previous["next_offset"]
             paths, next_offset, at_end = storage.read_directory_manifest(
-                Path(manifest["path"]), Path(source), offset=offset, limit=batch_size,
+                Path(manifest.get("pending_path", manifest["path"])), Path(source),
+                offset=offset, limit=batch_size, allow_empty=manifest.get("pending_count") == 0,
             )
             cursor: BatchCursor = {"next_offset": next_offset, "at_end": at_end}
             ti.xcom_push(key="cursor", value=cursor)
@@ -594,29 +616,43 @@ def pdf_creation(): # pylint: disable=too-many-locals
         documents, _, _ = storage.read_directory_manifest(Path(manifest["path"]), Path(source))
         if len(documents) != manifest["document_count"]:
             raise AirflowFailException("The document manifest changed during the run.")
+        pending_documents = set(documents)
+        if "pending_path" in manifest:
+            pending, _, _ = storage.read_directory_manifest(
+                Path(manifest["pending_path"]), Path(source),
+                allow_empty=manifest.get("pending_count") == 0,
+            )
+            if len(pending) != manifest.get("pending_count") or not pending_documents.issuperset(pending):
+                raise AirflowFailException("The pending document manifest changed during the run.")
+            pending_documents = set(pending)
         submitted_jobs_by_source = {
             job["document"]["source"]: job
             for job in (submitted_jobs or [])
             if job is not None and "document" in job
         }
-        report_results_by_source: dict[str, pdf_report.JobResult] = {
-            str(document): pdf_report.JobResult(
+        report_results_by_source: dict[str, pdf_report.JobResult] = {}
+        destination_path = Path(destination)
+        for document in documents:
+            output = f"{document.name}.pdf"
+            already_published = document not in pending_documents
+            report_results_by_source[str(document)] = pdf_report.JobResult(
                 document={
                     "source": str(document),
-                    "output": f"{document.name}.pdf",
+                    "output": output,
                 },
                 job_id=submitted_jobs_by_source.get(str(document), {}).get("job_id"),
-                status=pdf_utils.DocumentStatus.ERROR_PROCESSING,
-                output_path=None,
+                status=(
+                    pdf_utils.DocumentStatus.PDF_ALREADY_EXISTS if already_published
+                    else pdf_utils.DocumentStatus.ERROR_PROCESSING
+                ),
+                output_path=str(destination_path / output) if already_published else None,
                 date_done=None,
                 error=(
-                    "Processing failed without a final status; "
+                    None if already_published else "Processing failed without a final status; "
                     "see the failed task logs for details."
                 ),
                 language=None,
             )
-            for document in documents
-        }
         for result in results or []:
             if result is None or "document" not in result:
                 continue
@@ -683,7 +719,12 @@ def pdf_creation(): # pylint: disable=too-many-locals
         destination=destination_path,
     )
     run_path = prepare_run_directory(run_id="{{ run_id }}")
-    manifest = discover_documents(source_path, run_path, batch_size="{{ params.batch_size }}")
+    manifest = discover_documents(
+        source=source_path,
+        destination=destination_path,
+        run_path=run_path,
+        batch_size="{{ params.batch_size }}",
+    )
     validation >> run_path
 
     batches = process_batch.partial(
