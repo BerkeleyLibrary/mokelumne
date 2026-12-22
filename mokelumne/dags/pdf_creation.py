@@ -14,7 +14,6 @@ from airflow.sdk import (
     Variable,
     conf,
     dag,
-    get_current_context,
     task,
     task_group,
 )
@@ -125,6 +124,50 @@ def manifest_complete(*, loop: LoopContextAccessor) -> LoopDecision:
     if loop.result["at_end"]:
         return LoopDecision(stop=True, reason="Reached the end of the manifest")
     return LoopDecision(stop=False, reason="More documents remain in the manifest")
+
+
+def completion_email_content(
+    context: Context,
+    jinja_env: object,  # pylint: disable=unused-argument
+) -> str:
+    """Read the prepared email body or render a fallback notification."""
+    ti = context["ti"]
+    run_params = context["params"]
+
+    if ti.xcom_pull(task_ids="generate_summary") is not None:
+        try:
+            return (
+                static_files_run_dir(ti.dag_id, ti.run_id) / "email.html"
+            ).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            logger.warning("Could not read the prepared email body.", exc_info=True)
+
+    source = ti.xcom_pull(task_ids="build_path")
+    destination = ti.xcom_pull(task_ids="build_path__1")
+
+    if source is None:
+        source = str(
+            Path(run_params["source_volume"]) / run_params["source_subdirectory"]
+        )
+
+    if destination is None:
+        destination = str(
+            Path(run_params["destination_volume"]) / run_params["destination_subdirectory"]
+        )
+
+    base_url = conf.get("api", "base_url").rstrip("/")
+    dag_id = quote(ti.dag_id, safe="")
+    run_id = quote(ti.run_id, safe="")
+    report_url = f"{base_url}/dags/{dag_id}/runs/{run_id}"
+
+    return pdf_report.render_results_html(
+        source=source,
+        destination=destination,
+        language=run_params["language"],
+        results=None,
+        summary_only=True,
+        report_url=report_url,
+    )
 
 
 @dag(
@@ -596,7 +639,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
         ).expand(document=documents)
         outcomes >> finish_batch(documents["cursor"])  # type: ignore[index]
 
-    @task(trigger_rule="all_done", multiple_outputs=True)
+    @task(trigger_rule="all_done")
     def generate_summary(  # pylint: disable=too-many-arguments
         results: Iterable[dict | None] | None,
         *,
@@ -607,8 +650,8 @@ def pdf_creation(): # pylint: disable=too-many-locals
         language: str,
         dag_id: str,
         run_id: str,
-    ) -> pdf_report.ResultCounts:
-        """Write the run's HTML summary and return document outcome counts."""
+    ) -> int:
+        """Write the HTML report and completion email; return the failed-document count."""
         documents, _, _ = storage.read_directory_manifest(Path(manifest["path"]), Path(source))
         if len(documents) != manifest["document_count"]:
             raise AirflowFailException("The document manifest changed during the run.")
@@ -651,17 +694,25 @@ def pdf_creation(): # pylint: disable=too-many-locals
                     failure_details=result.get("failure_details", []),
                 )
 
-        html = pdf_report.render_results_html(
-            source=source,
-            destination=destination,
-            language=language,
-            results=report_results_by_source.values(),
+        report_path = static_files_run_dir(dag_id, run_id) / "index.html"
+
+        def render(summary_only: bool) -> str:
+            return pdf_report.render_results_html(
+                source=source,
+                destination=destination,
+                language=language,
+                results=report_results_by_source.values(),
+                summary_only=summary_only,
+                report_url=static_path_to_url(report_path) if summary_only else None,
+            )
+
+        report_path.write_text(render(summary_only=False), encoding="utf-8")
+
+        (report_path.parent / "email.html").write_text(
+            render(summary_only=True), encoding="utf-8",
         )
 
-        output_dir = static_files_run_dir(dag_id, run_id)
-        (output_dir / "index.html").write_text(html, encoding="utf-8")
-
-        return pdf_report.count_results(report_results_by_source.values())
+        return pdf_report.count_results(report_results_by_source.values())["failed"]
 
     @task
     def check_for_errors(failed_document_count: int) -> None:
@@ -681,45 +732,6 @@ def pdf_creation(): # pylint: disable=too-many-locals
         """Delete the scratch directory for this Dag run when enabled."""
         if validate_cleanup_directory(scratch_path, Variable.get("pdf_creation_scratch_base"), run_id):
             remove_run_directory(scratch_path)
-
-    @task(trigger_rule="all_done")
-    def prepare_email() -> str:
-        """Prepare a completion email even when PDF creation fails."""
-        context = get_current_context()
-        ti = context["ti"]
-        run_params = context["params"]
-        source = ti.xcom_pull(task_ids="build_path")
-        destination = ti.xcom_pull(task_ids="build_path__1")
-
-        if source is None:
-            source = str(
-                Path(run_params["source_volume"]) / run_params["source_subdirectory"]
-            )
-
-        if destination is None:
-            destination = str(
-                Path(run_params["destination_volume"]) / run_params["destination_subdirectory"]
-            )
-
-        counts = ti.xcom_pull(task_ids="generate_summary")
-
-        if counts is not None:
-            report_path = (
-                static_files_run_dir(ti.dag_id, ti.run_id) / "index.html"
-            )
-            report_url = static_path_to_url(report_path)
-        else:
-            base_url = conf.get("api", "base_url").rstrip("/")
-            dag_id = quote(ti.dag_id, safe="")
-            run_id = quote(ti.run_id, safe="")
-            report_url = f"{base_url}/dags/{dag_id}/runs/{run_id}"
-
-        return pdf_report.render_email_html(
-            source=source,
-            destination=destination,
-            counts=counts,
-            report_url=report_url,
-        )
 
     source_path = build_path(
         volume="{{ params.source_volume }}",
@@ -747,7 +759,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
         available_languages=fetch_ocr_languages(manifest, source_path, destination_path),
     ).loop(max_iterations=MAX_BATCH_ITERATIONS, until=manifest_complete)
 
-    summary = generate_summary(
+    failures = generate_summary(
         results=batches["process_document"]["return_document_status"].output,
         submitted_jobs=batches["process_document"]["submit_ocr_job"].output,
         manifest=manifest,
@@ -758,19 +770,25 @@ def pdf_creation(): # pylint: disable=too-many-locals
         run_id="{{ run_id }}",
     )
 
-    error_check = check_for_errors(summary["failed"])
+    error_check = check_for_errors(failures)
     batches >> error_check >> cleanup_run(run_path, run_id="{{ run_id }}")
-    email_body = prepare_email()
-    summary >> email_body
-    error_check >> email_body
 
-    EmailOperator(
+    send_email = EmailOperator(
         task_id="send_email",
+        trigger_rule="all_done",
         to="{{ params.email }}",
-        subject="PDF Creation Results",
+        subject=(
+            "PDF Creation Results: "
+            "{{ params.source_subdirectory or params.source_volume }} "
+            "({{ run_id }})"
+        ),
         from_email="lib-noreply@berkeley.edu",
-        html_content=email_body,
+        html_content=completion_email_content,
     )
+
+
+    failures >> send_email
+    error_check >> send_email
 
 
 pdf_creation()

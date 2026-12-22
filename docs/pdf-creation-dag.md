@@ -96,12 +96,20 @@ summarize_results
 When triggering the PDF Creation Dag, provide a valid email address using
 the required `email` parameter (Email address).
 
-A completion notification is sent after summary generation and error checking,
-regardless of whether document processing succeeds or fails. The email contains:
+A completion notification is sent after the summary generation and error
+checking tasks reach their terminal states, regardless of whether document
+processing succeeds or fails. The email contains:
 
 - The source and destination directories.
+- The requested OCR language.
 - Total, published, skipped, and failed document counts.
 - A link to the generated PDF creation report in Mokelumne.
+
+The email subject includes the source subdirectory (or source volume when
+no subdirectory is specified) and the Dag run ID.
+
+The detailed report and completion email share the same HTML template.
+The email omits individual document details.
 
 If the Dag fails before generating a report, the notification indicates that
 document processing results are unavailable and provides a link to the Dag run.

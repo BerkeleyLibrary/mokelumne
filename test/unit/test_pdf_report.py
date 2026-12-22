@@ -35,7 +35,10 @@ class TestRenderResultsHtml:
             "status": "PDF_ALREADY_EXISTS",
             "language": None,
         }
-        html = self.render([published(), failed, skipped, None])
+        html = self.render([
+            published(), failed, skipped, None,
+        ])
+
         assert "3 total: 1 published, 1 skipped, 1 failed" in html
         assert "Skipped (1)" in html
         assert "Failed (1)" in html
@@ -152,21 +155,17 @@ class TestRenderResultsHtml:
 
 
 class TestRenderEmailHtml:
-    """Tests for render_email_html."""
+    """Tests for render_results_html in summary-only mode."""
 
     def render(self, results):
         """Render an email with fixed directories and report URL."""
-        counts = (
-            pdf_report.count_results(results)
-            if results is not None
-            else None
-        )
-
-        return pdf_report.render_email_html(
+        return pdf_report.render_results_html(
             "/src",
             "/dest",
-            counts,
-            "https://mokelumne.example.com/results",
+            "eng",
+            results,
+            summary_only=True,
+            report_url="https://mokelumne.example.com/results",
         )
 
     def test_mixed_counts(self):
@@ -181,14 +180,13 @@ class TestRenderEmailHtml:
             "status": "PDF_ALREADY_EXISTS",
         }
 
-        html = "".join(self.render([
+        html = self.render([
             published(), failed, skipped, None,
-        ]).split())
+        ])
 
-        assert '<thscope="row">Totaldocuments</th><td>3</td>' in html
-        assert '<thscope="row">Published</th><td>1</td>' in html
-        assert '<thscope="row">Skipped</th><td>1</td>' in html
-        assert '<thscope="row">Failed</th><td>1</td>' in html
+        assert "3 total: 1 published, 1 skipped, 1 failed" in html
+        assert "<table" not in html
+        assert "disk full" not in html
 
     def test_failed_documents(self):
         """Notify the user when documents fail to process."""
@@ -205,7 +203,7 @@ class TestRenderEmailHtml:
         """Report when no documents were processed."""
         html = self.render([])
 
-        assert "No documents were processed." in html
+        assert "No jobs were run." in html
 
     def test_unavailable_results(self):
         """Do not report misleading counts when results are unavailable."""
@@ -213,6 +211,7 @@ class TestRenderEmailHtml:
 
         assert "Document processing results are unavailable." in html
         assert "<table" not in html
+        assert "0 total:" not in html
 
     def test_report_link(self):
         """Include a link to the results in Mokelumne."""
@@ -230,11 +229,13 @@ class TestRenderEmailHtml:
 
     def test_escapes_html(self):
         """Escape markup in directory paths."""
-        html = pdf_report.render_email_html(
+        html = pdf_report.render_results_html(
             "/src/<script>x</script>",
             "/dest",
-            pdf_report.count_results([]),
-            "https://mokelumne.example.com/results",
+            "eng",
+            [],
+            summary_only=True,
+            report_url="https://mokelumne.example.com/results",
         )
 
         assert "<script>" not in html

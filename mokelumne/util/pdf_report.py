@@ -64,10 +64,10 @@ class ResultCounts(TypedDict):
     failed: int
 
 
-def count_results(results: Iterable[JobResult | None]) -> ResultCounts:
-    """Count published, skipped, and failed documents."""
-    categories = categorize_results(results)
-
+def _count_categories(
+    categories: dict[str, list[JobResult]],
+) -> ResultCounts:
+    """Count documents in each result category."""
     return {
         "total": sum(len(jobs) for jobs in categories.values()),
         "published": len(categories["published"]),
@@ -76,13 +76,21 @@ def count_results(results: Iterable[JobResult | None]) -> ResultCounts:
     }
 
 
-def render_results_html(
+def count_results(results: Iterable[JobResult | None]) -> ResultCounts:
+    """Count published, skipped, and failed documents."""
+    return _count_categories(categorize_results(results))
+
+
+def render_results_html(  # pylint: disable=too-many-arguments
     source: str,
     destination: str,
     language: str,
-    results: Iterable[JobResult | None],
+    results: Iterable[JobResult | None] | None,
+    *,
+    summary_only: bool = False,
+    report_url: str | None = None,
 ) -> str:
-    """Render the run summary page.
+    """Render the PDF creation report or completion email.
 
     :param source: Source directory for the run.
     :type source: str
@@ -93,48 +101,24 @@ def render_results_html(
     :param results: Job results with ``job_id``, ``status``, ``output_path``,
         ``date_done``, ``error`` and ``language`` keys. A document identifies
         failures without a recorded processing status; ``None`` entries are ignored.
-    :type results: Iterable[JobResult | None]
+        If results itself is None, processing results are unavailable.
+    :type results: Iterable[JobResult | None] | None
+    :param summary_only: Omit individual document details when true.
+    :type summary_only: bool
+    :param report_url: Optional URL for accessing the run results in Mokelumne.
+    :type report_url: str | None
     :returns: The rendered HTML document.
     :rtype: str
     """
-    categories = categorize_results(results)
+    categories = categorize_results(results or [])
 
     return render(
         "pdf_creation/results.html",
         source=source,
         destination=destination,
         language=language,
-        total=sum(len(jobs) for jobs in categories.values()),
-        **categories,
-    )
-
-
-def render_email_html(
-    source: str,
-    destination: str,
-    counts: ResultCounts | None,
-    report_url: str,
-) -> str:
-    """Render a high-level PDF creation completion email.
-
-    :param source: Source directory for the run.
-    :type source: str
-    :param destination: Destination directory for the run.
-    :type destination: str
-    :param counts: Document outcome counts, or None if results are unavailable.
-    :type counts: ResultCounts | None
-    :param report_url: URL for accessing the run results in Mokelumne.
-    :type report_url: str
-    :returns: The rendered HTML email body.
-    :rtype: str
-    """
-    summary = counts if counts is not None else count_results([])
-
-    return render(
-        "pdf_creation/email.html",
-        source=source,
-        destination=destination,
-        **summary,
-        results_available=counts is not None,
+        counts=_count_categories(categories) if results is not None else None,
+        summary_only=summary_only,
         report_url=report_url,
+        **categories,
     )

@@ -389,6 +389,10 @@ class TestPDFCreationDag:
             generate_summary.__globals__, "static_files_run_dir",
             lambda dag_id, run_id: tmp_path,
         )
+        monkeypatch.setitem(
+            generate_summary.__globals__, "static_path_to_url",
+            lambda path: "https://mokelumne.example.com/report",
+        )
         manifest = tmp_path / "manifest.txt"
         manifest.write_text("a\nb\nc\nd\n", encoding="utf-8")
         document_results = [
@@ -429,12 +433,7 @@ class TestPDFCreationDag:
         )
 
         html = (tmp_path / "index.html").read_text(encoding="utf-8")
-        assert summary == {
-            "total": 4,
-            "published": 1,
-            "skipped": 1,
-            "failed": 2,
-        }
+        assert summary == 2
         assert "4 total: 1 published, 1 skipped, 2 failed" in html
         assert "boom" in html
         assert "process_document.await_job_completion" in html
@@ -444,6 +443,14 @@ class TestPDFCreationDag:
         assert "job-4" in html
         assert "Processing failed without a final status" in html
         assert html.index("/src/b") < html.index("/src/d")
+
+        email_html = (tmp_path / "email.html").read_text(encoding="utf-8")
+
+        assert "4 total: 1 published, 1 skipped, 2 failed" in email_html
+        assert "https://mokelumne.example.com/report" in email_html
+        assert "One or more documents failed to process." in email_html
+        assert "boom" not in email_html
+        assert "<table" not in email_html
 
 
 def test_map_index_uses_document_directory_name() -> None:
@@ -524,86 +531,68 @@ def test_discovery_rejects_batches_over_either_limit(
     with pytest.raises(AirflowFailException, match="must be between 1 and 2"):
         discover(str(tmp_path / "source"), str(tmp_path), 3)
 
-
 def test_completion_email_dependencies():
     """Send completion email regardless of document processing failures."""
-    prepare = DAG.get_task("prepare_email")
     send = DAG.get_task("send_email")
     cleanup = DAG.get_task("cleanup_run")
 
-    assert prepare.trigger_rule == "all_done"
-    assert {"generate_summary", "check_for_errors"} <= prepare.upstream_task_ids
-
-    assert "prepare_email" in send.upstream_task_ids
+    assert "prepare_email" not in DAG.task_ids
+    assert send.trigger_rule == "all_done"
+    assert {"generate_summary", "check_for_errors"} <= send.upstream_task_ids
 
     assert send.to == "{{ params.email }}"
+    assert "{{ run_id }}" in send.subject
+    assert callable(send.html_content)
+
     assert cleanup.trigger_rule == "all_success"
     assert not cleanup.downstream_task_ids
+    assert "params.source_subdirectory" in send.subject
 
 
 @pytest.mark.parametrize("failed", [0, 1])
-def test_prepare_email_with_summary(monkeypatch, tmp_path, failed):
-    """Prepare an email using the reconciled document counts."""
-    prepare_email = DAG.get_task("prepare_email").python_callable
-
-    counts = {
-        "total": 2,
-        "published": 2 - failed,
-        "skipped": 0,
-        "failed": failed,
-    }
-
-    xcom_values = {
-        "build_path": "/src",
-        "build_path__1": "/dest",
-        "generate_summary": counts,
-    }
+def test_completion_email_with_summary(monkeypatch, tmp_path, failed):
+    """Read the prepared email regardless of the failed-document count."""
+    email_content = DAG.get_task("send_email").html_content
 
     ti = Mock(dag_id="pdf_creation", run_id="run-1")
-    ti.xcom_pull.side_effect = lambda task_ids: xcom_values[task_ids]
+    ti.xcom_pull.return_value = failed
+
+    expected_html = f"<p>Failed documents: {failed}</p>"
+    (tmp_path / "email.html").write_text(expected_html, encoding="utf-8")
 
     run_dir = Mock(return_value=tmp_path)
-    report_url = Mock(return_value="https://mokelumne.example.com/report")
 
     monkeypatch.setitem(
-        prepare_email.__globals__, "static_files_run_dir", run_dir
-    )
-    monkeypatch.setitem(
-        prepare_email.__globals__, "static_path_to_url", report_url
+        email_content.__globals__, "static_files_run_dir", run_dir
     )
 
-    monkeypatch.setitem(
-        prepare_email.__globals__,
-        "get_current_context",
-        lambda: {"ti": ti, "params": {}},
-    )
+    html = email_content({"ti": ti, "params": {}}, None)
 
-    html = prepare_email()
-
-    assert "/src" in html
-    assert "/dest" in html
-    assert "https://mokelumne.example.com/report" in html
-
-    normalized = "".join(html.split())
-    assert '<thscope="row">Totaldocuments</th><td>2</td>' in normalized
-    assert f'<thscope="row">Failed</th><td>{failed}</td>' in normalized
-
+    assert html == expected_html
     run_dir.assert_called_once_with("pdf_creation", "run-1")
-    report_url.assert_called_once_with(tmp_path / "index.html")
+    ti.xcom_pull.assert_called_once_with(task_ids="generate_summary")
 
 
-def test_prepare_email_without_summary(monkeypatch):
-    """Prepare a fallback email when processing results are unavailable."""
-    prepare_email = DAG.get_task("prepare_email").python_callable
+@pytest.mark.parametrize("failed", [None, 0])
+def test_completion_email_without_summary(monkeypatch, tmp_path, failed):
+    """Render a fallback when summary generation or its email file is unavailable."""
+    email_content = DAG.get_task("send_email").html_content
 
     ti = Mock(dag_id="pdf_creation", run_id="run-1")
-    ti.xcom_pull.return_value = None
+    xcom_values = {
+        "generate_summary": failed,
+        "build_path": None,
+        "build_path__1": None,
+    }
+    ti.xcom_pull.side_effect = lambda task_ids: xcom_values[task_ids]
 
     config = Mock()
     config.get.return_value = "https://mokelumne.example.com/"
 
+    monkeypatch.setitem(email_content.__globals__, "conf", config)
     monkeypatch.setitem(
-        prepare_email.__globals__, "conf", config
+        email_content.__globals__, "static_files_run_dir",
+        lambda dag_id, run_id: tmp_path,
     )
 
     params = {
@@ -611,18 +600,14 @@ def test_prepare_email_without_summary(monkeypatch):
         "source_subdirectory": "collection",
         "destination_volume": "/srv/da",
         "destination_subdirectory": "pdfs",
+        "language": "eng",
     }
 
-    monkeypatch.setitem(
-        prepare_email.__globals__,
-        "get_current_context",
-        lambda: {"ti": ti, "params": params},
-    )
-
-    html = prepare_email()
+    html = email_content({"ti": ti, "params": params}, None)
 
     assert "/srv/pa/collection" in html
     assert "/srv/da/pdfs" in html
     assert "Document processing results are unavailable." in html
     assert "https://mokelumne.example.com/dags/pdf_creation/runs/run-1" in html
+    assert "0 total:" not in html
     assert "<table" not in html
