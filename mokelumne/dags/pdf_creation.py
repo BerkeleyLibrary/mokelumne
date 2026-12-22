@@ -578,7 +578,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
         ).expand(document=documents)
         outcomes >> finish_batch(documents["cursor"])  # type: ignore[index]
 
-    @task
+    @task(trigger_rule="all_done")
     def generate_summary(  # pylint: disable=too-many-arguments
         results: Iterable[dict | None] | None,
         *,
@@ -704,7 +704,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
         dag_id="{{ dag.dag_id }}",
         run_id="{{ run_id }}",
     )
-    check_for_errors(failures) >> cleanup_run(run_path, run_id="{{ run_id }}")
+    batches >> check_for_errors(failures) >> cleanup_run(run_path, run_id="{{ run_id }}")
 
 
 
