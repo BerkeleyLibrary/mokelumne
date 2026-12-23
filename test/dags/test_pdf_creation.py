@@ -3,6 +3,7 @@
 import hashlib
 from copy import copy
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -77,6 +78,7 @@ class TestPDFCreationDag:
             "subdirectory": "{{ params.destination_subdirectory }}",
         }
         for task_id in (
+            "discover_documents",
             "process_document.check_if_processed",
             "process_document.publish_pdf",
             "generate_summary",
@@ -363,7 +365,11 @@ class TestPDFCreationDag:
         assert error_check.trigger_rule == "all_success"
         assert {"generate_summary", "manifest_complete"} <= error_check.upstream_task_ids
 
-    def test_generate_summary_writes_index_html(self, monkeypatch, tmp_path):
+    @pytest.mark.parametrize(
+        "prefiltered",
+        [pytest.param(False, id="mapped-skip"), pytest.param(True, id="discovery-skip")],
+    )
+    def test_generate_summary_writes_index_html(self, monkeypatch, tmp_path, prefiltered):
         """Render published and failed document statuses to the run's index page."""
         generate_summary = DAG.get_task("generate_summary").python_callable
         monkeypatch.setitem(
@@ -372,6 +378,7 @@ class TestPDFCreationDag:
         )
         manifest = tmp_path / "manifest.txt"
         manifest.write_text("a\nb\nc\nd\n", encoding="utf-8")
+        snapshot = {"path": str(manifest), "document_count": 4}
         document_results = [
             {
                 "document": {"source": "/src/b", "output": "b.pdf"},
@@ -396,6 +403,11 @@ class TestPDFCreationDag:
                 "date_done": None, "error": None, "language": None,
             },
         ]
+        if prefiltered:
+            pending = tmp_path / "pending.txt"
+            pending.write_text("a\nb\nd\n", encoding="utf-8")
+            snapshot.update(pending_path=str(pending), pending_count=3)
+            document_results.pop()
 
         failures = generate_summary(
             document_results,
@@ -405,13 +417,14 @@ class TestPDFCreationDag:
                     "job_id": "job-4",
                 },
             ],
-            manifest={"path": str(manifest), "document_count": 4},
+            manifest=snapshot,
             source="/src", destination="/dest", language="eng", dag_id="pdf_creation", run_id="run-1",
         )
 
         html = (tmp_path / "index.html").read_text(encoding="utf-8")
         assert failures == 2
         assert "4 total: 1 published, 1 skipped, 2 failed" in html
+        assert "/dest/c.pdf" in html
         assert "boom" in html
         assert "process_document.await_job_completion" in html
         assert "AirflowSensorTimeout: OCR polling expired" in html
@@ -460,7 +473,7 @@ def test_http_task_map_index_uses_document_directory_name(task_id: str) -> None:
 
 
 def test_discovery_reuses_manifest_only_within_the_run(tmp_path: Path) -> None:
-    """Retries use the existing snapshot, and a new run sees newly added documents."""
+    """Reuse both snapshots on retries and rediscover source and output files in a fresh run."""
     source = tmp_path / "source"
     source.mkdir()
     for name in ("third", "first"):
@@ -470,20 +483,100 @@ def test_discovery_reuses_manifest_only_within_the_run(tmp_path: Path) -> None:
     first_run, next_run = tmp_path / "first_run", tmp_path / "next_run"
     first_run.mkdir()
     next_run.mkdir()
+    destination = tmp_path / "destination"
+    destination.mkdir()
+    (destination / "third.pdf").touch()
     discover = DAG.get_task("discover_documents").python_callable
 
-    initial = discover(str(source), str(first_run), 2)
+    initial = discover(str(source), str(destination), str(first_run), 2)
     new_document = source / "second"
     new_document.mkdir()
     (new_document / "page.tif").touch()
+    (destination / "first.pdf").touch()
 
-    assert discover(str(source), str(first_run), 2) == initial
+    assert discover(str(source), str(destination), str(first_run), 2) == initial
     assert initial["document_count"] == 2
+    assert initial["pending_count"] == 1
     assert Path(initial["path"]) == first_run / "manifest.txt"
     assert Path(initial["path"]).read_text(encoding="utf-8") == "first\nthird\n"
-    new_manifest = discover(str(source), str(next_run), 2)
+    assert Path(initial["pending_path"]) == first_run / "pending.txt"
+    assert Path(initial["pending_path"]).read_text(encoding="utf-8") == "first\n"
+    new_manifest = discover(str(source), str(destination), str(next_run), 2)
     assert new_manifest["document_count"] == 3
+    assert new_manifest["pending_count"] == 1
     assert Path(new_manifest["path"]).read_text(encoding="utf-8") == "first\nsecond\nthird\n"
+    assert Path(new_manifest["pending_path"]).read_text(encoding="utf-8") == "second\n"
+
+
+def test_read_batch_maps_only_pending_documents(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Apply the iteration limit and batch cursor to the ordered pending documents."""
+    source, destination = tmp_path / "source", tmp_path / "destination"
+    destination.mkdir()
+    for name in ("fourth", "third", "second", "first"):
+        document = source / name
+        document.mkdir(parents=True)
+        (document / "page.tif").touch()
+    (destination / "first.pdf").touch()
+    (destination / "third.pdf").touch()
+    (destination / "second.pdf").mkdir()
+
+    discover = DAG.get_task("discover_documents").python_callable
+    monkeypatch.setitem(discover.__globals__, "MAX_BATCH_ITERATIONS", 2)
+    manifest = discover(str(source), str(destination), str(tmp_path), 1)
+    assert manifest["document_count"] == 4
+    assert manifest["pending_count"] == 2
+
+    read_batch = DAG.get_task("read_batch").python_callable
+    ti = Mock()
+    first = read_batch(manifest, str(source), 1, ti, loop=SimpleNamespace(index=1))
+    cursor = ti.xcom_push.call_args.kwargs["value"]
+    assert first == [{"source": str(source / "fourth"), "output": "fourth.pdf"}]
+    assert not cursor["at_end"]
+
+    last = read_batch(manifest, str(source), 1, ti, loop=SimpleNamespace(index=2, previous=cursor))
+    assert last == [{"source": str(source / "second"), "output": "second.pdf"}]
+    assert ti.xcom_push.call_args.kwargs["value"]["at_end"]
+
+
+def test_all_published_finishes_with_no_mapped_documents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stop on an empty batch without contacting OCR and report all documents as skipped."""
+    source, destination = tmp_path / "source", tmp_path / "destination"
+    document = source / "existing"
+    document.mkdir(parents=True)
+    (document / "page.tif").touch()
+    destination.mkdir()
+    (destination / "existing.pdf").touch()
+
+    discover = DAG.get_task("discover_documents").python_callable
+    manifest = discover(str(source), str(destination), str(tmp_path), 25)
+    assert manifest["pending_count"] == 0
+
+    lookup = Mock()
+    monkeypatch.setattr("mokelumne.util.pdf_utils.get_ocr_languages", lookup)
+    fetch = DAG.get_task("fetch_ocr_languages").python_callable
+    assert fetch(manifest, str(source), str(destination)) == []
+    lookup.assert_not_called()
+
+    read_batch = DAG.get_task("read_batch").python_callable
+    ti = Mock()
+    assert read_batch(manifest, str(source), 25, ti, loop=SimpleNamespace(index=1)) == []
+    ti.xcom_push.assert_called_once_with(key="cursor", value={"next_offset": 0, "at_end": True})
+
+    generate_summary = DAG.get_task("generate_summary").python_callable
+    monkeypatch.setitem(
+        generate_summary.__globals__, "static_files_run_dir",
+        lambda dag_id, run_id: tmp_path,
+    )
+    failures = generate_summary(
+        [], submitted_jobs=[], manifest=manifest, source=str(source), destination=str(destination),
+        language="eng", dag_id="pdf_creation", run_id="run-1",
+    )
+    assert failures == 0
+    assert "1 total: 0 published, 1 skipped, 0 failed" in (tmp_path / "index.html").read_text(
+        encoding="utf-8",
+    )
 
 
 @pytest.mark.parametrize(
@@ -498,4 +591,4 @@ def test_discovery_rejects_batches_over_either_limit(
     monkeypatch.setenv("AIRFLOW__CORE__MAX_MAP_LENGTH", str(map_limit))
     monkeypatch.setitem(discover.__globals__, "MAX_BATCH_SIZE", dag_limit)
     with pytest.raises(AirflowFailException, match="must be between 1 and 2"):
-        discover(str(tmp_path / "source"), str(tmp_path), 3)
+        discover(str(tmp_path / "source"), str(tmp_path / "destination"), str(tmp_path), 3)

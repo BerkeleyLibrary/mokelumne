@@ -109,16 +109,19 @@ def _manifest_directory(root: Path, name: str) -> Path:
     return path
 
 
-def write_directory_manifest(path: Path, root: Path, names: Iterable[str]) -> None:
+def write_directory_manifest(
+    path: Path, root: Path, names: Iterable[str], *, allow_empty: bool = False,
+) -> None:
     """Publish a UTF-8 directory manifest once, even if two attempts race.
 
     :param Path path: Destination manifest file on shared storage.
     :param Path root: Directory whose immediate children are listed.
     :param Iterable[str] names: Directory names in processing order.
+    :param bool allow_empty: Whether to allow a manifest with no directory names.
     """
     root = root.resolve()
     entries = [_manifest_directory(root, name).name for name in names]
-    if not entries or len(entries) != len(set(entries)):
+    if (not entries and not allow_empty) or len(entries) != len(set(entries)):
         raise ValueError("Expected a nonempty manifest with unique directory names")
 
     with TemporaryDirectory(dir=path.parent) as temp_dir:
@@ -133,6 +136,7 @@ def write_directory_manifest(path: Path, root: Path, names: Iterable[str]) -> No
 
 def read_directory_manifest(
     path: Path, root: Path, *, offset: int = 0, limit: int | None = None,
+    allow_empty: bool = False,
 ) -> tuple[list[Path], int, bool]:
     """Read a directory manifest or resume reading one at a previous byte offset.
 
@@ -141,6 +145,7 @@ def read_directory_manifest(
     :param int offset: Byte offset to resume reading from.
     :param limit: Maximum number of entries to read, or None for the entire manifest.
     :type limit: int | None
+    :param bool allow_empty: Whether to allow reading an empty manifest at offset zero.
     :returns: Directory paths, the next byte offset, and whether the reader reached EOF.
     :rtype: tuple[list[Path], int, bool]
     """
@@ -157,7 +162,8 @@ def read_directory_manifest(
         next_offset = lines.tell()
         at_end = not lines.read(1)
 
-    if not entries or len(entries) != len(set(entries)):
+    empty_manifest = allow_empty and next_offset == 0 and at_end
+    if (not entries and not empty_manifest) or len(entries) != len(set(entries)):
         raise ValueError("Expected a nonempty manifest with unique directory names")
     return entries, next_offset, at_end
 

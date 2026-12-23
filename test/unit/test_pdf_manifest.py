@@ -23,6 +23,20 @@ def test_manifest_preserves_order_and_resumes_at_byte_offset(tmp_path: Path) -> 
     assert at_end
 
 
+def test_empty_manifest_requires_opt_in_and_preserves_snapshot(tmp_path: Path) -> None:
+    """Publish an empty snapshot explicitly and retain it when a later attempt has work."""
+    pending = tmp_path / "pending.txt"
+    with pytest.raises(ValueError, match="nonempty manifest"):
+        storage.write_directory_manifest(pending, tmp_path, [])
+
+    storage.write_directory_manifest(pending, tmp_path, [], allow_empty=True)
+    storage.write_directory_manifest(pending, tmp_path, ["new document"])
+
+    with pytest.raises(ValueError, match="nonempty manifest"):
+        storage.read_directory_manifest(pending, tmp_path, limit=25)
+    assert storage.read_directory_manifest(pending, tmp_path, limit=25, allow_empty=True) == ([], 0, True)
+
+
 @pytest.mark.parametrize("contents", ["", "document\ndocument\n", "../outside\n", "nested/document\n"])
 def test_manifest_rejects_invalid_entries(tmp_path: Path, contents: str) -> None:
     """Reject an empty, duplicate, or unsafe manifest when reusing a snapshot."""
