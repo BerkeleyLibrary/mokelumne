@@ -265,9 +265,10 @@ def pdf_creation(): # pylint: disable=too-many-locals
         manifest_path = Path(run_path) / "manifest.txt"
         if not storage.regular_file_exists(manifest_path):
             pdf_utils.validate_source_structure(source_path)
+            work_items = pdf_utils.discover_documents(source_path)
             storage.write_directory_manifest(
                 manifest_path, source_path,
-                (Path(item["source"]).name for item in pdf_utils.discover_documents(source_path)),
+                (Path(item["source"]).name for item in work_items),
             )
         documents, _, _ = storage.read_directory_manifest(manifest_path, source_path)
 
@@ -279,6 +280,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
                 if path.name in expected_outputs and path.is_file()
             }
             pending_outputs = expected_outputs - existing_outputs
+            # An empty pending manifest records that every document already has a PDF.
             storage.write_directory_manifest(
                 pending_path, source_path,
                 (document.name for document in documents if f"{document.name}.pdf" in pending_outputs),
@@ -616,43 +618,46 @@ def pdf_creation(): # pylint: disable=too-many-locals
         documents, _, _ = storage.read_directory_manifest(Path(manifest["path"]), Path(source))
         if len(documents) != manifest["document_count"]:
             raise AirflowFailException("The document manifest changed during the run.")
-        pending_documents = set(documents)
+        skipped_documents: set[Path] = set()
         if "pending_path" in manifest:
             pending, _, _ = storage.read_directory_manifest(
                 Path(manifest["pending_path"]), Path(source),
                 allow_empty=manifest.get("pending_count") == 0,
             )
-            if len(pending) != manifest.get("pending_count") or not pending_documents.issuperset(pending):
+            all_documents = set(documents)
+            if len(pending) != manifest.get("pending_count") or not all_documents.issuperset(pending):
                 raise AirflowFailException("The pending document manifest changed during the run.")
-            pending_documents = set(pending)
+            skipped_documents = all_documents.difference(pending)
         submitted_jobs_by_source = {
             job["document"]["source"]: job
             for job in (submitted_jobs or [])
             if job is not None and "document" in job
         }
-        report_results_by_source: dict[str, pdf_report.JobResult] = {}
-        destination_path = Path(destination)
-        for document in documents:
-            output = f"{document.name}.pdf"
-            already_published = document not in pending_documents
-            report_results_by_source[str(document)] = pdf_report.JobResult(
+        report_results_by_source: dict[str, pdf_report.JobResult] = {
+            str(document): pdf_report.JobResult(
                 document={
                     "source": str(document),
-                    "output": output,
+                    "output": f"{document.name}.pdf",
                 },
                 job_id=submitted_jobs_by_source.get(str(document), {}).get("job_id"),
-                status=(
-                    pdf_utils.DocumentStatus.PDF_ALREADY_EXISTS if already_published
-                    else pdf_utils.DocumentStatus.ERROR_PROCESSING
-                ),
-                output_path=str(destination_path / output) if already_published else None,
+                status=pdf_utils.DocumentStatus.ERROR_PROCESSING,
+                output_path=None,
                 date_done=None,
                 error=(
-                    None if already_published else "Processing failed without a final status; "
+                    "Processing failed without a final status; "
                     "see the failed task logs for details."
                 ),
                 language=None,
             )
+            for document in documents
+        }
+        destination_path = Path(destination)
+        for document in skipped_documents:
+            row = report_results_by_source[str(document)]
+            row["status"] = pdf_utils.DocumentStatus.PDF_ALREADY_EXISTS
+            row["output_path"] = str(destination_path / f"{document.name}.pdf")
+            row["error"] = None
+
         for result in results or []:
             if result is None or "document" not in result:
                 continue

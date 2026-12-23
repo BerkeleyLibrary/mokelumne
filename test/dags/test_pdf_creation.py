@@ -365,7 +365,10 @@ class TestPDFCreationDag:
         assert error_check.trigger_rule == "all_success"
         assert {"generate_summary", "manifest_complete"} <= error_check.upstream_task_ids
 
-    @pytest.mark.parametrize("prefiltered", [False, True])
+    @pytest.mark.parametrize(
+        "prefiltered",
+        [pytest.param(False, id="mapped-skip"), pytest.param(True, id="discovery-skip")],
+    )
     def test_generate_summary_writes_index_html(self, monkeypatch, tmp_path, prefiltered):
         """Render published and failed document statuses to the run's index page."""
         generate_summary = DAG.get_task("generate_summary").python_callable
