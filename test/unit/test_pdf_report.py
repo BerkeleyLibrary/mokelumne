@@ -218,7 +218,7 @@ class TestRenderEmailHtml:
         html = self.render([published()])
 
         assert 'href="https://mokelumne.example.com/results"' in html
-        assert "View results in Mokelumne" in html
+        assert "View full results in Mokelumne" in html
 
     def test_source_and_destination(self):
         """Include the source and destination directories."""
