@@ -5,13 +5,23 @@ from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypedDict, cast
+from urllib.parse import quote
 
-from airflow.sdk import Context, LoopDecision, Param, Variable, conf, dag, task, task_group
+from airflow.providers.smtp.operators.smtp import EmailOperator
+from airflow.sdk import (
+    Context,
+    LoopDecision,
+    Variable,
+    conf,
+    dag,
+    task,
+    task_group,
+)
 from airflow.sdk.exceptions import AirflowFailException, AirflowSkipException
 from airflow.sdk.execution_time.loop import LoopContextAccessor
 from airflow.sdk.types import TaskInstance
 
-from mokelumne.plugins.static_files.helpers import static_files_run_dir
+from mokelumne.plugins.static_files.helpers import static_files_run_dir, static_path_to_url
 from mokelumne.util import params, pdf_report, pdf_utils, storage
 from mokelumne.util.file_transfer import build_volume_path
 from mokelumne.util.pdf_creation_cleanup_utils import (
@@ -114,6 +124,50 @@ def manifest_complete(*, loop: LoopContextAccessor) -> LoopDecision:
     if loop.result["at_end"]:
         return LoopDecision(stop=True, reason="Reached the end of the manifest")
     return LoopDecision(stop=False, reason="More documents remain in the manifest")
+
+
+def completion_email_content(
+    context: Context,
+    jinja_env: object,  # pylint: disable=unused-argument
+) -> str:
+    """Read the prepared email body or render a fallback notification."""
+    ti = context["ti"]
+    run_params = context["params"]
+
+    if ti.xcom_pull(task_ids="generate_summary") is not None:
+        try:
+            return (
+                static_files_run_dir(ti.dag_id, ti.run_id) / "email.html"
+            ).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            logger.warning("Could not read the prepared email body.", exc_info=True)
+
+    source = ti.xcom_pull(task_ids="build_path")
+    destination = ti.xcom_pull(task_ids="build_path__1")
+
+    if source is None:
+        source = str(
+            Path(run_params["source_volume"]) / run_params["source_subdirectory"]
+        )
+
+    if destination is None:
+        destination = str(
+            Path(run_params["destination_volume"]) / run_params["destination_subdirectory"]
+        )
+
+    base_url = conf.get("api", "base_url").rstrip("/")
+    dag_id = quote(ti.dag_id, safe="")
+    run_id = quote(ti.run_id, safe="")
+    report_url = f"{base_url}/dags/{dag_id}/runs/{run_id}"
+
+    return pdf_report.render_results_html(
+        source=source,
+        destination=destination,
+        language=run_params["language"],
+        results=None,
+        summary_only=True,
+        report_url=report_url,
+    )
 
 
 @dag(
@@ -219,6 +273,13 @@ def manifest_complete(*, loop: LoopContextAccessor) -> LoopDecision:
             title="Documents per batch",
             description="Maximum number of documents to process in each loop iteration.",
             section="Advanced Configuration",
+        ),
+        "email": params.configurable_param(
+            "pdf_creation_email_",
+            type="string",
+            format="idn-email",
+            title="Email address",
+            description="Email address to notify when PDF creation completes.",
         ),
     },
 )
@@ -590,7 +651,7 @@ def pdf_creation(): # pylint: disable=too-many-locals
         dag_id: str,
         run_id: str,
     ) -> int:
-        """Write the run's HTML summary and return its failed-document count."""
+        """Write the HTML report and completion email; return the failed-document count."""
         documents, _, _ = storage.read_directory_manifest(Path(manifest["path"]), Path(source))
         if len(documents) != manifest["document_count"]:
             raise AirflowFailException("The document manifest changed during the run.")
@@ -633,21 +694,25 @@ def pdf_creation(): # pylint: disable=too-many-locals
                     failure_details=result.get("failure_details", []),
                 )
 
-        html = pdf_report.render_results_html(
-            source=source,
-            destination=destination,
-            language=language,
-            results=report_results_by_source.values(),
+        report_path = static_files_run_dir(dag_id, run_id) / "index.html"
+
+        def render(summary_only: bool) -> str:
+            return pdf_report.render_results_html(
+                source=source,
+                destination=destination,
+                language=language,
+                results=report_results_by_source.values(),
+                summary_only=summary_only,
+                report_url=static_path_to_url(report_path) if summary_only else None,
+            )
+
+        report_path.write_text(render(summary_only=False), encoding="utf-8")
+
+        (report_path.parent / "email.html").write_text(
+            render(summary_only=True), encoding="utf-8",
         )
 
-        output_dir = static_files_run_dir(dag_id, run_id)
-        (output_dir / "index.html").write_text(html, encoding="utf-8")
-        return sum(
-            result["status"] not in {
-                pdf_utils.DocumentStatus.PUBLISHED, pdf_utils.DocumentStatus.PDF_ALREADY_EXISTS,
-            }
-            for result in report_results_by_source.values()
-        )
+        return pdf_report.count_results(report_results_by_source.values())["failed"]
 
     @task
     def check_for_errors(failed_document_count: int) -> None:
@@ -704,8 +769,26 @@ def pdf_creation(): # pylint: disable=too-many-locals
         dag_id="{{ dag.dag_id }}",
         run_id="{{ run_id }}",
     )
-    batches >> check_for_errors(failures) >> cleanup_run(run_path, run_id="{{ run_id }}")
 
+    error_check = check_for_errors(failures)
+    batches >> error_check >> cleanup_run(run_path, run_id="{{ run_id }}")
+
+    send_email = EmailOperator(
+        task_id="send_email",
+        trigger_rule="all_done",
+        to="{{ params.email }}",
+        subject=(
+            "PDF Creation Results: "
+            "{{ params.source_subdirectory or params.source_volume }} "
+            "({{ run_id }})"
+        ),
+        from_email="lib-noreply@berkeley.edu",
+        html_content=completion_email_content,
+    )
+
+
+    failures >> send_email
+    error_check >> send_email
 
 
 pdf_creation()

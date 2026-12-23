@@ -39,13 +39,58 @@ class JobResult(TypedDict):
     failure_details: NotRequired[list[FailureDetail]]
 
 
-def render_results_html(
+def categorize_results(
+    results: Iterable[JobResult | None],
+) -> dict[str, list[JobResult]]:
+    """Categorize document results as published, skipped, or failed."""
+    jobs = [job for job in results if job is not None]
+
+    return {
+        "published": [job for job in jobs if job["status"] == PUBLISHED],
+        "skipped": [job for job in jobs if job["status"] == PDF_ALREADY_EXISTS],
+        "failed": [
+            job for job in jobs
+            if job["status"] not in {PUBLISHED, PDF_ALREADY_EXISTS}
+        ],
+    }
+
+
+class ResultCounts(TypedDict):
+    """High-level counts of document processing outcomes."""
+
+    total: int
+    published: int
+    skipped: int
+    failed: int
+
+
+def _count_categories(
+    categories: dict[str, list[JobResult]],
+) -> ResultCounts:
+    """Count documents in each result category."""
+    return {
+        "total": sum(len(jobs) for jobs in categories.values()),
+        "published": len(categories["published"]),
+        "skipped": len(categories["skipped"]),
+        "failed": len(categories["failed"]),
+    }
+
+
+def count_results(results: Iterable[JobResult | None]) -> ResultCounts:
+    """Count published, skipped, and failed documents."""
+    return _count_categories(categorize_results(results))
+
+
+def render_results_html(  # pylint: disable=too-many-arguments
     source: str,
     destination: str,
     language: str,
-    results: Iterable[JobResult | None],
+    results: Iterable[JobResult | None] | None,
+    *,
+    summary_only: bool = False,
+    report_url: str | None = None,
 ) -> str:
-    """Render the run summary page.
+    """Render the PDF creation report or completion email.
 
     :param source: Source directory for the run.
     :type source: str
@@ -56,26 +101,24 @@ def render_results_html(
     :param results: Job results with ``job_id``, ``status``, ``output_path``,
         ``date_done``, ``error`` and ``language`` keys. A document identifies
         failures without a recorded processing status; ``None`` entries are ignored.
-    :type results: Iterable[JobResult | None]
+        If results itself is None, processing results are unavailable.
+    :type results: Iterable[JobResult | None] | None
+    :param summary_only: Omit individual document details when true.
+    :type summary_only: bool
+    :param report_url: Optional URL for accessing the run results in Mokelumne.
+    :type report_url: str | None
     :returns: The rendered HTML document.
     :rtype: str
     """
-    normalized_results: list[JobResult] = [
-        job for job in results if job is not None
-    ]
-    published = [job for job in normalized_results if job["status"] == PUBLISHED]
-    skipped = [job for job in normalized_results if job["status"] == PDF_ALREADY_EXISTS]
-    failed = [
-        job for job in normalized_results
-        if job["status"] not in {PUBLISHED, PDF_ALREADY_EXISTS}
-    ]
+    categories = categorize_results(results or [])
+
     return render(
         "pdf_creation/results.html",
         source=source,
         destination=destination,
         language=language,
-        total=len(normalized_results),
-        published=published,
-        skipped=skipped,
-        failed=failed,
+        counts=_count_categories(categories) if results is not None else None,
+        summary_only=summary_only,
+        report_url=report_url,
+        **categories,
     )

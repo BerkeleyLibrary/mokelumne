@@ -1,11 +1,12 @@
 """Test the pdf_creation DAG."""
 
 import hashlib
-from copy import copy
+from copy import copy, deepcopy
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from airflow.exceptions import ParamValidationError
 from airflow.sdk.exceptions import AirflowFailException, AirflowSkipException
 
 from mokelumne.dags.pdf_creation import DOCUMENT_PROCESSING_TASK_IDS, record_document_failure
@@ -50,6 +51,24 @@ class TestPDFCreationDag:
         assert "max_total_poll_time" not in DAG.params
         assert "max_resolution" in DAG.params
         assert DAG.params["batch_size"] == 25
+        assert "email" in DAG.params
+
+    def test_email_param_accepts_valid_address(self):
+        """Accept a valid email address."""
+        email_param = deepcopy(DAG.params.get_param("email"))
+        assert email_param.resolve("user@example.com") == "user@example.com"
+
+    def test_email_param_rejects_invalid_address(self):
+        """Reject an invalid email address."""
+        email_param = deepcopy(DAG.params.get_param("email"))
+        with pytest.raises(ParamValidationError):
+            email_param.resolve("not-an-email")
+
+    def test_email_param_is_required(self):
+        """Require an email address."""
+        email_param = deepcopy(DAG.params.get_param("email"))
+        with pytest.raises(ParamValidationError):
+            email_param.resolve(None)
 
     def test_submission_polling_and_publication_order(self):
         """Submit prepared requests, poll their jobs, then publish completed PDFs."""
@@ -370,6 +389,10 @@ class TestPDFCreationDag:
             generate_summary.__globals__, "static_files_run_dir",
             lambda dag_id, run_id: tmp_path,
         )
+        monkeypatch.setitem(
+            generate_summary.__globals__, "static_path_to_url",
+            lambda path: "https://mokelumne.example.com/report",
+        )
         manifest = tmp_path / "manifest.txt"
         manifest.write_text("a\nb\nc\nd\n", encoding="utf-8")
         document_results = [
@@ -397,7 +420,7 @@ class TestPDFCreationDag:
             },
         ]
 
-        failures = generate_summary(
+        summary = generate_summary(
             document_results,
             submitted_jobs=[
                 {
@@ -410,7 +433,7 @@ class TestPDFCreationDag:
         )
 
         html = (tmp_path / "index.html").read_text(encoding="utf-8")
-        assert failures == 2
+        assert summary == 2
         assert "4 total: 1 published, 1 skipped, 2 failed" in html
         assert "boom" in html
         assert "process_document.await_job_completion" in html
@@ -420,6 +443,14 @@ class TestPDFCreationDag:
         assert "job-4" in html
         assert "Processing failed without a final status" in html
         assert html.index("/src/b") < html.index("/src/d")
+
+        email_html = (tmp_path / "email.html").read_text(encoding="utf-8")
+
+        assert "4 total: 1 published, 1 skipped, 2 failed" in email_html
+        assert "https://mokelumne.example.com/report" in email_html
+        assert "One or more documents failed to process." in email_html
+        assert "boom" not in email_html
+        assert "<table" not in email_html
 
 
 def test_map_index_uses_document_directory_name() -> None:
@@ -499,3 +530,84 @@ def test_discovery_rejects_batches_over_either_limit(
     monkeypatch.setitem(discover.__globals__, "MAX_BATCH_SIZE", dag_limit)
     with pytest.raises(AirflowFailException, match="must be between 1 and 2"):
         discover(str(tmp_path / "source"), str(tmp_path), 3)
+
+def test_completion_email_dependencies():
+    """Send completion email regardless of document processing failures."""
+    send = DAG.get_task("send_email")
+    cleanup = DAG.get_task("cleanup_run")
+
+    assert "prepare_email" not in DAG.task_ids
+    assert send.trigger_rule == "all_done"
+    assert {"generate_summary", "check_for_errors"} <= send.upstream_task_ids
+
+    assert send.to == "{{ params.email }}"
+    assert "{{ run_id }}" in send.subject
+    assert callable(send.html_content)
+
+    assert cleanup.trigger_rule == "all_success"
+    assert not cleanup.downstream_task_ids
+    assert "params.source_subdirectory" in send.subject
+
+
+@pytest.mark.parametrize("failed", [0, 1])
+def test_completion_email_with_summary(monkeypatch, tmp_path, failed):
+    """Read the prepared email regardless of the failed-document count."""
+    email_content = DAG.get_task("send_email").html_content
+
+    ti = Mock(dag_id="pdf_creation", run_id="run-1")
+    ti.xcom_pull.return_value = failed
+
+    expected_html = f"<p>Failed documents: {failed}</p>"
+    (tmp_path / "email.html").write_text(expected_html, encoding="utf-8")
+
+    run_dir = Mock(return_value=tmp_path)
+
+    monkeypatch.setitem(
+        email_content.__globals__, "static_files_run_dir", run_dir
+    )
+
+    html = email_content({"ti": ti, "params": {}}, None)
+
+    assert html == expected_html
+    run_dir.assert_called_once_with("pdf_creation", "run-1")
+    ti.xcom_pull.assert_called_once_with(task_ids="generate_summary")
+
+
+@pytest.mark.parametrize("failed", [None, 0])
+def test_completion_email_without_summary(monkeypatch, tmp_path, failed):
+    """Render a fallback when summary generation or its email file is unavailable."""
+    email_content = DAG.get_task("send_email").html_content
+
+    ti = Mock(dag_id="pdf_creation", run_id="run-1")
+    xcom_values = {
+        "generate_summary": failed,
+        "build_path": None,
+        "build_path__1": None,
+    }
+    ti.xcom_pull.side_effect = lambda task_ids: xcom_values[task_ids]
+
+    config = Mock()
+    config.get.return_value = "https://mokelumne.example.com/"
+
+    monkeypatch.setitem(email_content.__globals__, "conf", config)
+    monkeypatch.setitem(
+        email_content.__globals__, "static_files_run_dir",
+        lambda dag_id, run_id: tmp_path,
+    )
+
+    params = {
+        "source_volume": "/srv/pa",
+        "source_subdirectory": "collection",
+        "destination_volume": "/srv/da",
+        "destination_subdirectory": "pdfs",
+        "language": "eng",
+    }
+
+    html = email_content({"ti": ti, "params": params}, None)
+
+    assert "/srv/pa/collection" in html
+    assert "/srv/da/pdfs" in html
+    assert "Document processing results are unavailable." in html
+    assert "https://mokelumne.example.com/dags/pdf_creation/runs/run-1" in html
+    assert "0 total:" not in html
+    assert "<table" not in html

@@ -35,7 +35,10 @@ class TestRenderResultsHtml:
             "status": "PDF_ALREADY_EXISTS",
             "language": None,
         }
-        html = self.render([published(), failed, skipped, None])
+        html = self.render([
+            published(), failed, skipped, None,
+        ])
+
         assert "3 total: 1 published, 1 skipped, 1 failed" in html
         assert "Skipped (1)" in html
         assert "Failed (1)" in html
@@ -149,3 +152,118 @@ class TestRenderResultsHtml:
         html = "".join(self.render([skipped]).split())
 
         assert "<td>/dest/skipped.pdf</td><td>N/A</td>" in html
+
+
+class TestRenderEmailHtml:
+    """Tests for render_results_html in summary-only mode."""
+
+    def render(self, results):
+        """Render an email with fixed directories and report URL."""
+        return pdf_report.render_results_html(
+            "/src",
+            "/dest",
+            "eng",
+            results,
+            summary_only=True,
+            report_url="https://mokelumne.example.com/results",
+        )
+
+    def test_mixed_counts(self):
+        """Show counts for published, skipped, and failed documents."""
+        failed = {
+            **published("job-2"),
+            "status": "PUBLISH_FAILED",
+            "error": "disk full",
+        }
+        skipped = {
+            **published("job-3"),
+            "status": "PDF_ALREADY_EXISTS",
+        }
+
+        html = self.render([
+            published(), failed, skipped, None,
+        ])
+
+        assert "3 total: 1 published, 1 skipped, 1 failed" in html
+        assert "<table" not in html
+        assert "disk full" not in html
+
+    def test_failed_documents(self):
+        """Notify the user when documents fail to process."""
+        failed = {
+            **published(),
+            "status": "PUBLISH_FAILED",
+        }
+
+        html = self.render([failed])
+
+        assert "One or more documents failed to process." in html
+
+    def test_empty_results(self):
+        """Report when no documents were processed."""
+        html = self.render([])
+
+        assert "No jobs were run." in html
+
+    def test_unavailable_results(self):
+        """Do not report misleading counts when results are unavailable."""
+        html = self.render(None)
+
+        assert "Document processing results are unavailable." in html
+        assert "<table" not in html
+        assert "0 total:" not in html
+
+    def test_report_link(self):
+        """Include a link to the results in Mokelumne."""
+        html = self.render([published()])
+
+        assert 'href="https://mokelumne.example.com/results"' in html
+        assert "View full results in Mokelumne" in html
+
+    def test_source_and_destination(self):
+        """Include the source and destination directories."""
+        html = self.render([published()])
+
+        assert "/src" in html
+        assert "/dest" in html
+
+    def test_escapes_html(self):
+        """Escape markup in directory paths."""
+        html = pdf_report.render_results_html(
+            "/src/<script>x</script>",
+            "/dest",
+            "eng",
+            [],
+            summary_only=True,
+            report_url="https://mokelumne.example.com/results",
+        )
+
+        assert "<script>" not in html
+        assert "&lt;script&gt;" in html
+
+
+def test_count_results():
+    """Count published, skipped, and failed documents separately."""
+    results = [
+        published(),
+        {**published("job-2"), "status": "PDF_ALREADY_EXISTS"},
+        {**published("job-3"), "status": "PUBLISH_FAILED"},
+        None,
+    ]
+
+    assert pdf_report.count_results(results) == {
+        "total": 3,
+        "published": 1,
+        "skipped": 1,
+        "failed": 1,
+    }
+
+
+def test_count_results_empty():
+    """Return zero counts when no document results exist."""
+    assert pdf_report.count_results([]) == {
+        "total": 0,
+        "published": 0,
+        "skipped": 0,
+        "failed": 0,
+    }

@@ -6,16 +6,36 @@
 </head>
 <body>
   <h1>PDF creation results</h1>
+
+  {% if summary_only %}
+  <p>Your PDF creation run has finished.</p>
+  {% endif %}
+
   <dl>
     <dt>Source directory</dt>
     <dd>{{ source }}</dd>
     <dt>Destination directory</dt>
     <dd>{{ destination }}</dd>
+    {% if language is not none %}
     <dt>Requested OCR language</dt>
     <dd>{{ language or "automatic" }}</dd>
+    {% endif %}
+    {% if counts is not none %}
     <dt>Jobs</dt>
-    <dd>{{ total }} total: {{ published|length }} published, {{ skipped|length }} skipped, {{ failed|length }} failed</dd>
+    <dd>{{ counts.total }} total: {{ counts.published }} published, {{ counts.skipped }} skipped, {{ counts.failed }} failed</dd>
+    {% endif %}
   </dl>
+
+  {% if counts is none %}
+  <p>Document processing results are unavailable.
+     Please review the Dag run for details.</p>
+  {% elif not counts.total %}
+  <p>No jobs were run.</p>
+  {% elif summary_only and counts.failed %}
+  <p>One or more documents failed to process.</p>
+  {% endif %}
+
+  {% if not summary_only %}
 
   {% if failed %}
   <h2>Failed ({{ failed|length }})</h2>
@@ -82,8 +102,15 @@
   </table>
   {% endif %}
 
-  {% if not total %}
-  <p>No jobs were run.</p>
+  {% endif %}
+
+  {% if report_url %}
+  <p><a href="{{ report_url }}">View full results in Mokelumne</a></p>
+  {% endif %}
+
+  {% if summary_only %}
+  <hr>
+  <p>This is an automated notification from Mokelumne.</p>
   {% endif %}
 </body>
 </html>
